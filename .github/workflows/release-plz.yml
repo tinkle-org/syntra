@@ -47,41 +47,44 @@ env:
 # separate crates.io credential, exposed only to the gated publication step.
 
 jobs:
+  release-source:
+    name: Identify reviewed release source
+    if: github.repository == 'tinkle-org/syntra' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.proof.outputs.sha }}
+      go_sha: ${{ steps.proof.outputs.go_sha }}
+    steps:
+      # Run the verifier from the trusted workflow revision, NOT the retry input.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: proof
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/go_release.py identify
+
   validate-release:
     name: Release validation
+    needs: [release-source]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
     steps:
-      - name: Validate manual retry input
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          RELEASE_COMMIT: ${{ inputs.release_commit }}
-        run: |
-          test "$GITHUB_REF" = refs/heads/main
-          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release_commit must be a full lowercase commit SHA" >&2; exit 1; }
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.release_commit || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a merged release PR on main for manual retry
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_COMMIT: ${{ inputs.release_commit }}
-        run: |
-          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
-          if git rev-parse --verify "${RELEASE_COMMIT}^2" >/dev/null 2>&1; then
-            echo "manual retries require a squash-merged release commit, not a merge commit" >&2
-            exit 1
-          fi
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_COMMIT}/pulls" \
-            --jq 'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == env.RELEASE_COMMIT and (.head.ref | startswith("release-plz-")))' \
-            | python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() == "true" else "commit must be the merge of a release-plz PR on main")'
       - name: Require Buf and local evidence inputs in the retry target
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -156,10 +159,10 @@ jobs:
 
   release-plz-release:
     name: Release-plz release
-    needs: [validate-release]
+    needs: [release-source, validate-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    if: github.repository_owner == 'tinkle-org' && github.ref == 'refs/heads/main'
+    if: needs.release-source.outputs.sha != ''
     permissions:
       contents: write
       pull-requests: read
@@ -171,7 +174,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_commit || github.sha }}
+          ref: ${{ needs.release-source.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Install Rust toolchain
@@ -185,6 +188,78 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  go-native:
+    needs: [release-source]
+    if: needs.release-source.outputs.go_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/go-sdk.yml
+    with:
+      ref: ${{ needs.release-source.outputs.go_sha }}
+      artifacts: true
+
+  go-package:
+    needs: [release-source, go-native]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      amd64: ${{ steps.install.outputs.amd64 }}
+      arm64: ${{ steps.install.outputs.arm64 }}
+    env:
+      RELEASE_COMMIT: ${{ needs.release-source.outputs.go_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -I scripts/go_release.py download
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: install
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/go-native-release:/inputs/go-native-release:ro" \
+            -v "$GITHUB_OUTPUT:/job-output" -e GITHUB_OUTPUT=/job-output -e RUNNER_TEMP=/inputs \
+            -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_REF -e GITHUB_SHA -e RELEASE_COMMIT -e VERIFY_ARCH \
+            "$GO_IMAGE" python3 -I scripts/go_release.py install
+        env:
+          VERIFY_ARCH: ${{ matrix.arch }}
+          GO_IMAGE: golang:1.23.12-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db
+
+  go-release:
+    needs: [release-source, go-package, release-plz-release]
+    if: needs.release-source.outputs.go_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: ${{ needs.release-source.outputs.go_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -I scripts/go_release.py download
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python3 -I scripts/go_release.py publish
+        env:
+          VERIFIED_AMD64: ${{ needs.go-package.outputs.amd64 }}
+          VERIFIED_ARM64: ${{ needs.go-package.outputs.arm64 }}
+          GH_TOKEN: ${{ github.token }}
 
   release-plz-pr:
     name: Release-plz PR
@@ -217,7 +292,7 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Sync both fuzz workspace lockfiles on the generated release PR
+      - name: Sync the fuzz workspace lockfile on the generated release PR
         if: steps.release-pr.outputs.prs_created == 'true'
         shell: bash
         env:
@@ -233,16 +308,12 @@ jobs:
           ' >/dev/null
           git switch --detach "$head"
           rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 update --workspace --manifest-path rust/core/fuzz/Cargo.toml
-          cargo +1.89.0 fetch --locked --manifest-path rust/core/fuzz/Cargo.toml
-          cargo +1.89.0 update --workspace --manifest-path rust/runtime/fuzz/Cargo.toml
-          cargo +1.89.0 fetch --locked --manifest-path rust/runtime/fuzz/Cargo.toml
-          if git diff --quiet -- rust/core/fuzz/Cargo.lock rust/runtime/fuzz/Cargo.lock; then exit 0; fi
+          cargo +1.89.0 update --workspace --manifest-path fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path fuzz/Cargo.toml
+          if git diff --quiet -- fuzz/Cargo.lock; then exit 0; fi
           # shellcheck disable=SC2016 # The variables in the mutation belong to GraphQL.
-          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $core:Base64String!, $runtime:Base64String!) {
+          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $lock:Base64String!) {
             createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$head,
-              message:{headline:"chore(release): sync fuzz workspace lockfiles"},
-              fileChanges:{additions:[{path:"rust/core/fuzz/Cargo.lock",contents:$core},
-                                      {path:"rust/runtime/fuzz/Cargo.lock",contents:$runtime}]}}) { commit { oid } }
-          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" \
-             -f core="$(base64 -w0 rust/core/fuzz/Cargo.lock)" -f runtime="$(base64 -w0 rust/runtime/fuzz/Cargo.lock)"
+              message:{headline:"chore(release): sync fuzz workspace lockfile"},
+              fileChanges:{additions:[{path:"fuzz/Cargo.lock",contents:$lock}]}}) { commit { oid } }
+          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" -f lock="$(base64 -w0 fuzz/Cargo.lock)"

@@ -5,4 +5,4 @@ clean: true
 plugins:
   - remote: buf.build/community/neoeinstein-prost:v0.4.0
     revision: 1
-    out: rust/core/src/generated
+    out: crates/syntra-core/src/generated

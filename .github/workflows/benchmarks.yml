@@ -4,17 +4,17 @@ on:
   push:
     branches: [main]
     paths:
-      - 'rust/**/src/**/*.rs'
-      - 'rust/**/benches/**/*.rs'
+      - 'crates/**/src/**/*.rs'
+      - 'crates/**/benches/**/*.rs'
       - 'proto/**/*.proto'
       - 'buf*.yaml'
-      - 'rust/core/tests/bench_allocations.rs'
+      - 'crates/syntra-core/tests/bench_allocations.rs'
       - 'scripts/benchmark_baseline.py'
-      - 'rust/**/build.rs'
+      - 'crates/**/build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'rust/**/Cargo.toml'
-      - 'rust/**/Cargo.lock'
+      - 'crates/**/Cargo.toml'
+      - 'crates/**/Cargo.lock'
       - '.cargo/config'
       - '.cargo/config.toml'
       - 'rust-toolchain.toml'

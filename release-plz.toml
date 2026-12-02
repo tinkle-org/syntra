@@ -1,4 +1,4 @@
-# Rust package release automation for the syntra workspace.
+# Rust package release automation for the syntra-rs workspace.
 #
 # The crates share `workspace.package.version` and are tagged per-crate as
 # `syntra-<crate>-vX.Y.Z`, which matches release-plz's default

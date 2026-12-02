@@ -9,11 +9,11 @@ import tempfile
 
 from local_inputs import regular_file
 
-KERNEL = "rust/core/src/secure_channel/mod.rs"
-NATIVE_FIXTURES = "rust/core/tests/fixtures/syntra_1_0_context.rs"
-RECORD_FIXTURES = "rust/core/tests/connection_records.rs"
-NATIVE_WS = "rust/net/src/websocket.rs"
-NATIVE_TLS = "rust/net/src/tls.rs"
+KERNEL = "crates/syntra-core/src/secure_channel/mod.rs"
+NATIVE_FIXTURES = "crates/syntra-core/tests/fixtures/syntra_1_0_context.rs"
+RECORD_FIXTURES = "crates/syntra-core/tests/connection_records.rs"
+NATIVE_WS = "crates/syntra-net/src/websocket.rs"
+NATIVE_TLS = "crates/syntra-net/src/tls.rs"
 CONSTANTS = (
     "PROTOCOL", "DOMAIN", "AEAD_TAG_BYTES", "NOISE_MESSAGE_BYTES", "MIN_SCOPE_BYTES",
     "MAX_SCOPE_BYTES", "MODE_OFFSET", "CARRIER_OFFSET", "SERVER_KEY_ID_OFFSET",
@@ -139,10 +139,10 @@ def probe(root, contexts, negatives, layout):
                "frame": "MAX_FRAME", "records": "MAX_RECORDS", "age": "MAX_AGE.as_secs()"}
     key_array = one(r"pub struct Secret32\(Zeroizing<(\[u8;\s*\d+\])>\);", text, "Secret32 array size")[1]
     metrics["auth_key"] = "size_of::<" + key_array + ">()"
-    handshake = regular_file(root, "rust/core/src/handshake.rs").decode()
+    handshake = regular_file(root, "crates/syntra-core/src/handshake.rs").decode()
     code += [const(handshake, name) for name in ("MIN_VERSION", "MAX_VERSION")]
     metrics.update(min_version="MIN_VERSION", max_version="MAX_VERSION")
-    code.append(const(regular_file(root, "rust/core/src/frame.rs").decode(), "MAX_FRAME_BYTES"))
+    code.append(const(regular_file(root, "crates/syntra-core/src/frame.rs").decode(), "MAX_FRAME_BYTES"))
     metrics["core_frame"] = "MAX_FRAME_BYTES"
     fields = ','.join('"' + key + '":{}' for key in metrics)
     fmt = '{{"kind":"constants","protocol":{:?},"domain":{:?},' + fields + '}}'
