@@ -191,6 +191,16 @@ class CiWorkflowTests(unittest.TestCase):
                     if job_id == "compat-windows":
                         self.assertEqual(step["shell"], "pwsh")
 
+    def test_windows_ci_runs_the_isolated_file_store_suite(self):
+        job = self.workflow["jobs"]["windows-file-store"]
+        self.assertEqual(job["runs-on"], "windows-2022")
+        for gate in [job, *job["steps"]]:
+            self.assertNotIn("if", gate)
+            self.assertNotIn("continue-on-error", gate)
+        self.assertEqual([s["run"] for s in job["steps"] if "run" in s], [
+            "cargo test --locked -p syntra-runtime --no-default-features --features file-store",
+        ])
+
     def test_macos_ci_job_uses_pinned_actions_and_minimal_permissions(self):
         """Check the macOS runner, timeout, permissions, and pinned actions and toolchain."""
         job = self.workflow["jobs"]["native-macos"]
@@ -245,12 +255,12 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(required["if"], "always()")
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
-            "clippy", "rust", "native-macos", "generated-rust", "manifest-cases",
+            "clippy", "rust", "native-macos", "windows-file-store", "generated-rust", "manifest-cases",
             "package", "security", "parser-checks", "actionlint", "dependency-review",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        for job in ("rust", "native-macos", "generated-rust", "manifest-cases", "parser-checks", "security"):
+        for job in ("rust", "native-macos", "windows-file-store", "generated-rust", "manifest-cases", "parser-checks", "security"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}
