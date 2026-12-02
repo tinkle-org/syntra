@@ -39,12 +39,12 @@ impl syntra_view_t {
         unsafe { bytes(self.data, self.len, max) }
     }
     unsafe fn array<const N: usize>(&self) -> AbiResult<&[u8; N]> {
-        if self.len != N || self.data.is_null() {
+        if self.len != N {
             return Err(INVALID);
         }
         // SAFETY: exact size checked; alignment is 1. The caller keeps the
         // underlying immutable C region live for this borrow.
-        Ok(unsafe { &*self.data.cast::<[u8; N]>() })
+        unsafe { self.data.cast::<[u8; N]>().as_ref() }.ok_or(INVALID)
     }
     unsafe fn nonzero_secret(self) -> AbiResult<Secret32> {
         // SAFETY: exact-size check before borrowing; Secret32 owns the copy.

@@ -219,11 +219,12 @@ pub unsafe extern "C" fn syntra_listener_open(
     port: *mut u16,
 ) -> i32 {
     boundary(|| {
-        // SAFETY: independent writable outputs, checked before binding anything.
-        unsafe {
-            write(out, ptr::null_mut())?;
-            write(port, 0)?;
-        }
+        let out = ptr::NonNull::new(out).ok_or(INVALID)?;
+        // SAFETY: the caller supplies writable, aligned storage, possibly uninitialized.
+        unsafe { out.write(ptr::null_mut()) };
+        let port = ptr::NonNull::new(port).ok_or(INVALID)?;
+        // SAFETY: the port slot is writable, aligned and disjoint from the handle slot.
+        unsafe { port.write(0) };
         if abi != SYNTRA_ABI_VERSION {
             return Err(MISMATCH);
         }
