@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.8](https://github.com/tinkle-org/syntra/compare/syntra-core-v1.0.0-rc.7...syntra-core-v1.0.0-rc.8) - 2026-12-02
+
+### Added
+
+- *(go)* add a generated Rust-backed SDK ([#63](https://github.com/tinkle-org/syntra/pull/63))
+
+### Fixed
+
+- restore Windows file-store and dependency validation ([#60](https://github.com/tinkle-org/syntra/pull/60))
+
+### Other
+
+- *(repo)* reorganize the Rust workspace ([#62](https://github.com/tinkle-org/syntra/pull/62))
+
 ## [1.0.0-rc.7](https://github.com/tinkle-org/syntra-rs/compare/syntra-core-v1.0.0-rc.6...syntra-core-v1.0.0-rc.7) - 2026-11-28
 
 ### Added

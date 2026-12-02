@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.8](https://github.com/tinkle-org/syntra/compare/syntra-net-v1.0.0-rc.7...syntra-net-v1.0.0-rc.8) - 2026-12-02
+
+### Added
+
+- *(go)* add a generated Rust-backed SDK ([#63](https://github.com/tinkle-org/syntra/pull/63))
+
+### Other
+
+- *(transport)* prevent stalled partial-frame test from hanging ([#68](https://github.com/tinkle-org/syntra/pull/68))
+- *(transport)* stabilize idle receipt validation on Windows ([#67](https://github.com/tinkle-org/syntra/pull/67))
+- *(repo)* reorganize the Rust workspace ([#62](https://github.com/tinkle-org/syntra/pull/62))
+
 ## [1.0.0-rc.7](https://github.com/tinkle-org/syntra-rs/compare/syntra-net-v1.0.0-rc.6...syntra-net-v1.0.0-rc.7) - 2026-11-28
 
 ### Added
