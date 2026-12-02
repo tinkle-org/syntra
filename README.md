@@ -30,8 +30,8 @@ security-patched toolchain. Current dependency pins are:
 | Dependency | Version |
 | --- | --- |
 | `prost` | =0.14.6 |
-| `snow` | =0.10.0 |
-| `getrandom` | 0.3 |
+| `snow` | =0.10.3 |
+| `getrandom` (core) | 0.4 |
 | `tokio` | 1 |
 | `tungstenite` / `tokio-tungstenite` | 0.30 |
 | `rustls` | 0.23 |
@@ -310,7 +310,9 @@ and full-state persistence under `(principal, stable stream, generation, checkpo
 `recovery::persistence::FileRecoveryStore`, available on native targets with
 `syntra-runtime/file-store`, is a single-writer full-record reference with atomic
 replacement and uncertainty reporting, not encrypted credential
-storage or a production source/history database. A digest or memory store is not
+storage or a production source/history database. On Windows, use a private
+directory on a local NTFS volume. Creating it requires write access to flush its
+parent; reopening an already durable directory does not. A digest or memory store is not
 durable-effect evidence. See [the persistence source contract](crates/syntra-runtime/src/recovery/persistence.rs)
 for ownership and storage assumptions. WASM embedders supply their own durable
 store; the native ABI has a separate
