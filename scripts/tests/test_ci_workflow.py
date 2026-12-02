@@ -211,8 +211,8 @@ class CiWorkflowTests(unittest.TestCase):
     def test_macos_ci_job_uses_pinned_actions_and_minimal_permissions(self):
         """Check the macOS runner, timeout, permissions, and pinned actions and toolchain."""
         job = self.workflow["jobs"]["native-macos"]
-        self.assertEqual(job["runs-on"], "macos-15")
-        self.assertEqual(self.scheduled["jobs"]["compat-macos"]["runs-on"], "macos-15")
+        self.assertEqual(job["runs-on"], "avrea-macos-26-8-vcpu")
+        self.assertEqual(self.scheduled["jobs"]["compat-macos"]["runs-on"], job["runs-on"])
         self.assertEqual(job["timeout-minutes"], "45")
         self.assertEqual(job["permissions"], {"contents": "read"})
         actions = [step for step in job["steps"] if "uses" in step]

@@ -190,6 +190,15 @@ cancel for PRs):
   `publish = false` are excluded. See
   [release-plz.toml](release-plz.toml) and the workflow's credential gates.
 
+Both macOS jobs use [Avrea's macOS 26 ARM64 runner](https://docs.avrea.com/runners/#macos).
+In the [Avrea console](https://console.avrea.com), choose **GitHub organization**
+and install the [Organization App](https://docs.avrea.com/getting-started/) for
+`tinkle-org`, granting access to `syntra`. If approval is required, a GitHub
+organization owner must approve it. Before switching, check that the Avrea runner
+group permits `syntra` as a public repository and that the organization has
+[credits or room in its budget](https://docs.avrea.com/billing/). Keep fork PR
+approvals in place and verify the macOS job on an approved fork PR without secrets.
+
 Dependabot updates `cargo` and `github-actions` weekly; update SHAs via
 Dependabot PRs after review, never floating tags.
 

@@ -79,7 +79,7 @@ jobs:
 
   compat-macos:
     name: native compat (macOS)
-    runs-on: macos-15
+    runs-on: avrea-macos-26-8-vcpu
     timeout-minutes: 45
     permissions:
       contents: read
