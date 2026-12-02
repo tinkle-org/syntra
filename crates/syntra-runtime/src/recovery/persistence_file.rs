@@ -134,9 +134,9 @@ impl FileRecoveryStore {
     /// process lock, validate all records and boundedly clean reserved orphan
     /// temps. Existing lock files are normal, not stale-lock errors. Contention,
     /// unsafe paths, or unsupported filesystem primitives return Unavailable.
-    /// An existing store directory must already have a durable entry in its
-    /// parent. Serialize first-time provisioning; if creation was interrupted,
-    /// sync the parent before treating a leftover directory as pre-provisioned.
+    /// First initialization must be able to flush the parent, even if the store
+    /// directory already exists. Reopening an initialized store does not need
+    /// parent write access. Do not pre-create or remove the store's lock file.
     pub fn open(path: impl AsRef<Path>, limits: StoreLimits) -> Result<Self, PersistenceError> {
         limits.validate()?;
         let path = absolute_path(path.as_ref())?;
@@ -144,12 +144,11 @@ impl FileRecoveryStore {
         #[cfg(windows)]
         check_windows_volume(&path)?;
         check_ancestors(parent)?;
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
+        let parent_handle = match fs::symlink_metadata(&path) {
+            Ok(_) => None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Acquire the parent handle before mkdir: an ACL that permits
                 // mkdir but not flushing must not leave a half-provisioned store.
-                #[cfg(windows)]
                 let parent_handle =
                     directory_for_sync(parent).map_err(|_| PersistenceError::Unavailable)?;
                 let builder = &mut fs::DirBuilder::new();
@@ -161,29 +160,30 @@ impl FileRecoveryStore {
                 builder
                     .create(&path)
                     .map_err(|_| PersistenceError::Unavailable)?;
-                #[cfg(windows)]
-                if parent_handle.sync_all().is_err() {
-                    // Only this newly created, still-empty directory. If it
-                    // remains, the existing-directory provisioning rule applies.
-                    let _cleanup = fs::remove_dir(&path);
-                    return Err(PersistenceError::Unavailable);
-                }
-                #[cfg(not(windows))]
-                sync_directory(parent).map_err(|_| PersistenceError::Unavailable)?;
+                Some(parent_handle)
             }
             Err(_) => return Err(PersistenceError::Unavailable),
-        }
+        };
         let directory = check_directory(&path)?;
         let lock_path = path.join(LOCK_NAME);
-        let lock = match private_new(&lock_path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        let lock = match fs::symlink_metadata(&lock_path) {
+            Ok(_) => {
                 check_file(&lock_path, &directory)?;
                 OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&lock_path)
                     .map_err(|_| PersistenceError::Unavailable)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Another opener may have done mkdir without flushing its parent.
+                // Publish the permanent lock file only after that entry is durable.
+                match parent_handle {
+                    Some(handle) => handle.sync_all(),
+                    None => sync_directory(parent),
+                }
+                .map_err(|_| PersistenceError::Unavailable)?;
+                private_new(&lock_path).map_err(|_| PersistenceError::Unavailable)?
             }
             Err(_) => return Err(PersistenceError::Unavailable),
         };
@@ -668,12 +668,13 @@ fn directory_for_sync(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+#[cfg(not(windows))]
+fn directory_for_sync(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let directory = directory_for_sync(path)?;
-    #[cfg(not(windows))]
-    let directory = File::open(path)?;
-    directory.sync_all()
+    directory_for_sync(path)?.sync_all()
 }
 
 fn read_exact(file: &mut File, bytes: &mut [u8]) -> Result<(), PersistenceError> {
@@ -740,30 +741,45 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn only_creation_needs_a_writable_parent_handle() {
+    fn visible_directory_without_lock_still_requires_parent_flush() {
         use std::os::windows::fs::OpenOptionsExt;
 
         let parent = Directory::new();
         fs::create_dir(&parent.0).unwrap();
-        let provisioned = parent.0.join("existing");
-        fs::create_dir(&provisioned).unwrap();
-        sync_directory(&parent.0).unwrap();
+        let path = parent.0.join("store");
+        // Leave the creator at the cut immediately after mkdir, before parent sync.
+        fs::create_dir(&path).unwrap();
 
         // Deny opening this specific directory for writing, not its children.
-        let _deny_parent_write = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .share_mode(1) // FILE_SHARE_READ
-            .open(&parent.0)
-            .unwrap();
+        let deny_parent_write = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(&parent.0)
+                .unwrap()
+        };
+        let guard = deny_parent_write();
         let missing = parent.0.join("missing");
         assert_eq!(
             FileRecoveryStore::open(&missing, StoreLimits::default()).err(),
             Some(PersistenceError::Unavailable)
         );
         assert!(!missing.try_exists().unwrap());
-        let mut store = FileRecoveryStore::open(provisioned, StoreLimits::default()).unwrap();
+        assert_eq!(
+            FileRecoveryStore::open(&path, StoreLimits::default()).err(),
+            Some(PersistenceError::Unavailable)
+        );
+        assert!(!path.join(LOCK_NAME).try_exists().unwrap());
+        drop(guard);
+
+        let mut store = FileRecoveryStore::open(&path, StoreLimits::default()).unwrap();
         store.commit(&scope(), None, snapshot(false)).unwrap();
+        drop(store);
+
+        let _guard = deny_parent_write();
+        let store = FileRecoveryStore::open(&path, StoreLimits::default()).unwrap();
+        assert_eq!(store.load(&scope()).unwrap(), Some(snapshot(false)));
     }
 
     fn scope() -> PersistenceScope {
