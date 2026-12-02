@@ -1083,6 +1083,11 @@ async fn wait_for_fixture_signal(signal: &Notify, message: &str) {
     wait_for_fixture_state(|| notified.as_mut().enable(), message).await;
 }
 
+async fn join_fixture_task<T>(task: tokio::task::JoinHandle<T>, message: &str) -> T {
+    wait_for_fixture_state(|| task.is_finished(), message).await;
+    task.await.unwrap()
+}
+
 /// Drive each idle wake 15 ms late without letting OS scheduling spend freshness.
 async fn idle_refreshed_pair(
     time: &ManualTime,
@@ -1334,25 +1339,51 @@ async fn partial_ordinary_frame_exact_write_cutoff_aborts_before_commit_with_fre
 }
 
 /// Stalled ordinary ciphertext cannot be spliced with a terminal result or trigger commit.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_partial_frame_aborts_without_mutation_or_receipt_splice() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(0);
     let gate = Arc::new(Gate::default());
-    let (client, host) = controlled_pair(authority.clone(), gate.clone()).await;
+    let (client, host) = join_fixture_task(
+        tokio::spawn(controlled_pair_with_clock(
+            authority.clone(),
+            gate.clone(),
+            Some(time.clock.clone()),
+        )),
+        "TCP fixture did not connect",
+    )
+    .await;
     gate.pause_after(11);
     let conn = client.conn.clone();
-    let ordinary = tokio::spawn(async move {
+    let mut ordinary = tokio::spawn(async move {
         conn.call("/example.Authority/Echo", vec![42; 200_000], 2000)
             .await
     });
-    gate.blocked.notified().await;
-    assert!(client.conn.call(METHOD, vec![], 400).await.is_err());
-    closed(&host).await;
+    tokio::select! {
+        _ = &mut ordinary => panic!("echo finished before its partial write stalled"),
+        () = wait_for_fixture_signal(&gate.blocked, "echo writer did not block") => {}
+    }
+    let conn = client.conn.clone();
+    let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 400).await });
+    wait_for_fixture_signal(&authority.reserved, "receipt did not reach the barrier").await;
+    assert!(!host.is_closed() && !ordinary.is_finished() && !receipt.is_finished());
+
+    // Cross the 50 ms write cutoff with the gate still closed and both RPCs unexpired.
+    tokio::time::advance(Duration::from_millis(51)).await;
+    wait_for_fixture_state(|| host.is_closed(), "stalled write did not close the host").await;
+    assert!(join_fixture_task(ordinary, "echo did not abort")
+        .await
+        .is_err());
+    assert!(join_fixture_task(receipt, "receipt did not abort")
+        .await
+        .is_err());
     assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
-    gate.release();
-    assert!(ordinary.await.unwrap().is_err());
-    client.close().await;
-    host.close().await;
+    join_fixture_task(
+        tokio::spawn(async move { tokio::join!(client.close(), host.close()) }),
+        "TCP fixture did not shut down",
+    )
+    .await;
+    time.finish().await;
 }
 
 /// External denial blocks the remainder of a partially handed-off receipt.
