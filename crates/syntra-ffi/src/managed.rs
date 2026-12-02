@@ -59,7 +59,8 @@ impl syntra_view_t {
             .map_err(|_| INVALID)?
             .parse()
             .map_err(|_| INVALID)?;
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        let ip = addr.ip().to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() {
             return Err(INVALID);
         }
         Ok(addr)
@@ -679,3 +680,30 @@ mod listener;
 #[cfg(feature = "go-tcp")]
 #[path = "sdk_client.rs"]
 mod sdk_client;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_address(address: &str) -> AbiResult<SocketAddr> {
+        let view = syntra_view_t {
+            data: address.as_ptr(),
+            len: address.len(),
+        };
+        // SAFETY: the borrowed string remains live and immutable through parsing.
+        unsafe { view.address() }
+    }
+
+    #[test]
+    fn address_rejects_ipv4_mapped_wildcard_and_multicast() {
+        for address in ["[::ffff:0.0.0.0]:1234", "[::ffff:224.0.0.1]:1234"] {
+            assert_eq!(parse_address(address), Err(INVALID), "{address}");
+        }
+    }
+
+    #[test]
+    fn address_preserves_ipv4_mapped_unicast() {
+        let address = "[::ffff:127.0.0.1]:1234";
+        assert_eq!(parse_address(address), Ok(address.parse().unwrap()));
+    }
+}

@@ -217,12 +217,17 @@ func TestConcurrentCallsThroughCopies(t *testing.T) {
 }
 
 func TestCancelledCallsReleaseAdmissionWithoutReplay(t *testing.T) {
+	const calls = 40
 	var effects atomic.Int32
-	entered := make(chan struct{}, 1)
+	entered := make(chan string, 1)
 	release := make(chan struct{})
-	_, cfg := listen(t, map[string]syntra.Handler{echo: func(ctx context.Context, _ []byte) ([]byte, error) {
+	_, cfg := listen(t, map[string]syntra.Handler{echo: func(ctx context.Context, b []byte) ([]byte, error) {
 		effects.Add(1)
-		entered <- struct{}{}
+		select {
+		case entered <- string(b):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		select {
 		case <-ctx.Done():
 		case <-release:
@@ -231,20 +236,34 @@ func TestCancelledCallsReleaseAdmissionWithoutReplay(t *testing.T) {
 	}})
 	c := ready(t, cfg)
 	outer := bounded(t)
-	// Exceed the native owner's total slot count. Not draining unread terminals
-	// would eventually yield BUSY even though each handler has finished.
-	for range 40 {
+	// Count admitted cancellations, not attempts, to exceed the native slot count.
+	for admitted, attempt := int32(0), 1; admitted < calls; attempt++ {
+		id := fmt.Sprint(attempt)
 		ctx, cancel := context.WithCancel(outer)
 		result := make(chan error, 1)
-		go func() { _, err := c.Call(ctx, echo, nil); result <- err }()
+		go func() { _, err := c.Call(ctx, echo, []byte(id)); result <- err }()
 		select {
-		case <-entered:
+		case got := <-entered:
+			if got != id {
+				cancel()
+				t.Fatalf("attempt %s: handler entered for attempt %s", id, got)
+			}
 		case err := <-result:
 			cancel()
-			t.Fatalf("call did not reach handler: %v", err)
+			// Releasing the handler doesn't drain the native result. Retry only
+			// a rejected admission; effects also catches entry if both cases are ready.
+			if !errors.Is(err, syntra.ErrBusy) || effects.Load() != admitted {
+				t.Fatalf("attempt %s after %d admissions: unexpected result before cancellation: %v", id, admitted, err)
+			}
+			select {
+			case <-outer.Done():
+				t.Fatalf("admission still busy after %d/%d cancellations: %v", admitted, calls, outer.Err())
+			case <-time.After(time.Millisecond):
+			}
+			continue
 		case <-outer.Done():
 			cancel()
-			t.Fatal(outer.Err())
+			t.Fatalf("waiting for handler after %d/%d cancellations: %v", admitted, calls, outer.Err())
 		}
 		cancel()
 		if err := receive(t, result); !errors.Is(err, context.Canceled) {
@@ -255,9 +274,10 @@ func TestCancelledCallsReleaseAdmissionWithoutReplay(t *testing.T) {
 		case <-outer.Done():
 			t.Fatal(outer.Err())
 		}
+		admitted++
 	}
-	if effects.Load() != 40 {
-		t.Fatalf("dispatched %d calls, want exactly 40", effects.Load())
+	if got := effects.Load(); got != calls {
+		t.Fatalf("dispatched %d calls, want exactly %d", got, calls)
 	}
 }
 

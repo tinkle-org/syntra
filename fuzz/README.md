@@ -18,7 +18,7 @@ compilation. The pinned nightly builds the targets using `fuzz/Cargo.lock`.
 | PRs and `main` | `python3 fuzz/check.py 60` | 4 KiB for each target |
 | Weekly | `python3 fuzz/check.py 900 --large-frame` | 1 MiB + 1 byte for `frame`; 4 KiB for `stream` and `recovery` |
 
-The numeric argument is seconds **per target**. Each `seeds/*.hex` line is one
+The numeric argument is 1–900 seconds **per target**. Each `seeds/*.hex` line is one
 synthetic input. `--large-frame` adds a request with an 8 KiB payload and two
 envelopes at the 1 MiB decoder limit and one byte over it. The extra byte tests
 rejection; it does not raise the decoder limit.

@@ -69,11 +69,11 @@ a workspace run alone does not prove default feature isolation.
 
 | Crate | APIs / source |
 |---|---|
-| `syntra-core` | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
-| `syntra-runtime` | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
-| `syntra-net` | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
-| `syntra-ffi` | Native C ABI with explicit production and test-fixture modes |
-| `syntra-integration` | Unpublished fixture peer and Docker carrier integration tests |
+| [`syntra-core`](crates/syntra-core/) | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
+| [`syntra-runtime`](crates/syntra-runtime/) | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
+| [`syntra-net`](crates/syntra-net/) | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
+| [`syntra-ffi`](crates/syntra-ffi/) | Native C ABI with explicit production and test-fixture modes |
+| [`syntra-integration`](crates/syntra-integration/) | Unpublished fixture peer and Docker carrier integration tests |
 
 For downstream native TCP use, depend on `syntra-net` with `default-features = false`
 and `features = ["tcp"]` when the application owns a Tokio runtime, or select

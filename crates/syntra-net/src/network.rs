@@ -35,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 use syntra_core::secure_channel::{Carrier, ClientConfig, ServerConfig};
-use syntra_runtime::{ConnectionConfig, Handler, Host, ShutdownPhase};
+use syntra_runtime::{elapsed::ElapsedFailure, ConnectionConfig, Handler, Host, ShutdownPhase};
 use tokio::{
     runtime::{Builder, Handle},
     sync::{broadcast, mpsc, watch, OwnedSemaphorePermit, Semaphore},
@@ -149,19 +149,29 @@ pub(crate) enum CallTimeout {
 }
 
 impl CallTimeout {
-    fn millis(&self) -> Result<u32, Error> {
+    fn millis(&self) -> Result<u32, ElapsedFailure> {
         match self {
             Self::Millis(ms) => Ok(*ms),
             #[cfg(feature = "media")]
             Self::Until(end) => {
-                let left = end.remaining().map_err(|_| Error::Timeout)?;
+                let left = end.remaining()?;
                 // Never round up or pass zero: zero starts a fresh default budget.
                 match left.as_millis() {
-                    0 => Err(Error::Timeout),
+                    0 => Err(ElapsedFailure::Deadline),
                     ms => Ok(u32::try_from(ms).unwrap_or(u32::MAX)),
                 }
             }
         }
+    }
+
+    fn dispatch_millis(&self) -> Result<u32, syntra_core::SyntraError> {
+        self.millis().map_err(|failure| {
+            let message = match failure {
+                ElapsedFailure::Deadline => "expired before dispatch",
+                ElapsedFailure::ContinuityLost => "elapsed clock continuity lost before dispatch",
+            };
+            syntra_core::SyntraError::DeadlineExceeded(message.into())
+        })
     }
 }
 pub type DialFuture = Pin<Box<dyn Future<Output = Result<ClientHandle, Error>> + Send>>;
@@ -1088,20 +1098,15 @@ impl ManagedClient {
         let (operation, result) = result_pair();
         let bounded = credit.is_some();
         lock(&operation.0.value).credit = credit;
-        timeout.millis()?;
+        timeout.millis().map_err(|_| Error::Timeout)?;
         self.network.submit(async move {
             let value = match (active, generation) {
                 (Ok(client), Some(generation)) => {
                     // Construct the underlying synchronous snapshot FIRST, then
                     // verify our submission generation. Controls on another thread
                     // cannot slip a successor between this check and the snapshot.
-                    let call = client.call_timed(&method, payload, move || {
-                        timeout.millis().map_err(|_| {
-                            syntra_core::SyntraError::DeadlineExceeded(
-                                "expired before dispatch".into(),
-                            )
-                        })
-                    });
+                    let call =
+                        client.call_timed(&method, payload, move || timeout.dispatch_millis());
                     if client.is_generation_current(generation) {
                         call.await.map(|mut response| {
                             if bounded && response.value.capacity() > response.value.len() {
@@ -1682,6 +1687,31 @@ mod tests {
         collections::VecDeque,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[cfg(feature = "media")]
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_timeout_distinguishes_expiry_from_clock_discontinuity() {
+        use syntra_core::SyntraError;
+        use syntra_runtime::elapsed::ElapsedClock;
+
+        let clock = ElapsedClock::lifecycle_driven();
+        let timeout = CallTimeout::Until(clock.deadline_after(Duration::from_secs(1)).unwrap());
+        assert_eq!(timeout.millis(), Ok(1000));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            timeout.dispatch_millis(),
+            Err(SyntraError::DeadlineExceeded(message)) if message == "expired before dispatch"
+        ));
+
+        let timeout = CallTimeout::Until(clock.deadline_after(Duration::from_secs(1)).unwrap());
+        assert_eq!(timeout.millis(), Ok(1000));
+        clock.invalidate();
+        assert!(matches!(
+            timeout.dispatch_millis(),
+            Err(SyntraError::DeadlineExceeded(message))
+                if message == "elapsed clock continuity lost before dispatch"
+        ));
+    }
 
     fn accept_settings() -> ServerSettings {
         use syntra_core::secure_channel::{generate_server_key, Mode, VerifiedIdentity};

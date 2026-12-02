@@ -2,7 +2,7 @@
 #![cfg(all(feature = "tcp", not(target_arch = "wasm32")))]
 use futures_util::future::BoxFuture;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -48,7 +48,7 @@ struct AuthorityFixture {
     reads: AtomicUsize,
     mode: AtomicUsize,
     committed: Notify,
-    pending_observed: Notify,
+    pending_observed: AtomicBool,
     reserved: Notify,
     release: Notify,
     trace: Arc<EventTrace>,
@@ -65,7 +65,7 @@ impl AuthorityFixture {
             reads: AtomicUsize::new(0),
             mode: AtomicUsize::new(mode),
             committed: Notify::new(),
-            pending_observed: Notify::new(),
+            pending_observed: AtomicBool::new(false),
             reserved: Notify::new(),
             release: Notify::new(),
             trace: Arc::new(EventTrace::new()),
@@ -99,7 +99,7 @@ impl Authority for AuthorityFixture {
                     outcome_id,
                 },
                 None => {
-                    self.pending_observed.notify_one();
+                    self.pending_observed.store(true, Ordering::SeqCst);
                     OutcomeEvidence::OwnedPending(withdrawal)
                 }
             }
@@ -510,29 +510,53 @@ async fn encrypted_tcp_exact_receipt_and_retirement() {
     host.close().await;
 }
 /// The watchdog observes the owned withdrawal while the result is still unresolved.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn encrypted_tcp_serves_the_authoritative_outcome_not_the_request_payload() {
-    for (mode, expected) in [(6, &b""[..]), (7, &b"resolved"[..])] {
+    let time = ManualTime::new();
+    for (mode, expected) in [(6, &b""[..]), (7, &b"retired"[..])] {
         let authority = AuthorityFixture::new(mode);
-        let (client, host) = pair(authority.clone(), b"resolved".to_vec(), true).await;
+        let (client, host) = controlled_pair_with_clock(
+            authority.clone(),
+            Arc::new(Gate::default()),
+            Some(time.clock.clone()),
+        )
+        .await;
         let conn = client.conn.clone();
         let call = tokio::spawn(async move { conn.call(CHOICE, b"guess".to_vec(), 2000).await });
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            authority.pending_observed.notified(),
+        wait_for_fixture_state(
+            || authority.state.lock().unwrap().1.is_some() || call.is_finished(),
+            "outcome withdrawal was not recorded",
         )
-        .await
-        .unwrap();
+        .await;
+        assert!(!call.is_finished(), "call ended before the watchdog tick");
+        assert!(!authority.pending_observed.load(Ordering::SeqCst));
+
+        // Drive the real watchdog after withdrawal: past its 50 ms interval but
+        // still inside the 100 ms freshness window. The callback remains held.
+        tokio::time::advance(Duration::from_millis(65)).await;
+        wait_for_fixture_state(
+            || authority.pending_observed.load(Ordering::SeqCst) || host.is_closed(),
+            "watchdog did not read pending outcome evidence",
+        )
+        .await;
+        assert!(
+            authority.pending_observed.load(Ordering::SeqCst),
+            "host closed before the watchdog observed the pending withdrawal"
+        );
+        assert!(!host.is_closed());
+        assert!(host.host.terminal_coordinator().unwrap().raw_allowed());
         assert!(!call.is_finished());
         assert!(host.host.notify(b"ordinary".to_vec()).await.is_err());
         authority.release.notify_one();
+        wait_for_fixture_state(|| call.is_finished(), "authoritative result did not arrive").await;
         let result = call.await.unwrap().unwrap();
         assert_eq!(result, expected);
-        closed(&host).await;
+        wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
         assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
         client.close().await;
         host.close().await;
     }
+    time.finish().await;
 }
 
 #[tokio::test]

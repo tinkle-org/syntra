@@ -14,11 +14,20 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import go_release as r
+
+
+def pack_artifact(names, raw):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w') as z:
+        for name in names:
+            z.writestr(name, raw)
+    data = out.getvalue()
+    return data, 'sha256:' + hashlib.sha256(data).hexdigest()
 
 
 class ReleaseTests(unittest.TestCase):
@@ -188,24 +197,43 @@ class ReleaseTests(unittest.TestCase):
 
     def test_actions_digest_and_exact_artifact_member(self):
         name = r.archive('amd64')
-        def packed(names, raw):
-            out = io.BytesIO()
-            with zipfile.ZipFile(out, 'w') as z:
-                for n in names:
-                    z.writestr(n, raw)
-            data = out.getvalue()
-            return data, 'sha256:' + hashlib.sha256(data).hexdigest()
-
         raw = (self.artifacts / name).read_bytes()
-        data, digest = packed([name], raw)
+        data, digest = pack_artifact([name], raw)
         self.assertEqual(r.unpack(data, digest, name), raw)
-        for args in ((data, ''), packed([name, 'extra'], raw), packed(['../' + name], raw),
-                     packed([r.archive('arm64')], raw), packed([name], b'wrong file contents')):
+        for args in ((data, ''), pack_artifact([name, 'extra'], raw), pack_artifact(['../' + name], raw),
+                     pack_artifact([r.archive('arm64')], raw), pack_artifact([name], b'wrong file contents')):
             with self.assertRaises(ValueError):
                 r.unpack(*args, name)
 
     def package(self, directory='candidate.git'):
         return r.package(self.source, self.sha, self.artifacts, self.work / directory)
+
+    def test_download_extracts_both_archives_from_this_run(self):
+        responses, archives, expected = [], [], {}
+        for arch, artifact_id in (('amd64', 1234), ('arm64', 5678)):
+            name = f'libsyntra_linux_{arch}.a'
+            raw = (self.artifacts / name).read_bytes()
+            data, digest = pack_artifact([name], raw)
+            responses.append({'total_count': 1, 'artifacts': [{
+                'name': f'go-native-{arch}', 'expired': False, 'id': artifact_id,
+                'size_in_bytes': len(data), 'digest': digest,
+            }]})
+            archives.append(data)
+            expected[name] = raw
+
+        dest = self.work / 'downloads'
+        with patch.object(r, 'api', side_effect=responses) as api, \
+                patch.object(subprocess, 'check_output', side_effect=archives) as binary:
+            r.download(dest, '4242')
+        self.assertEqual(api.call_args_list, [
+            call('actions/runs/4242/artifacts?name=go-native-amd64'),
+            call('actions/runs/4242/artifacts?name=go-native-arm64'),
+        ])
+        self.assertEqual(binary.call_args_list, [
+            call(['gh', 'api', f'repos/{r.REPO}/actions/artifacts/1234/zip']),
+            call(['gh', 'api', f'repos/{r.REPO}/actions/artifacts/5678/zip']),
+        ])
+        self.assertEqual({path.name: path.read_bytes() for path in dest.iterdir()}, expected)
 
     def test_download_selects_only_exact_unexpired_names_from_this_run(self):
         for count, name, expired in ((0, '', False), (2, 'go-native-amd64', False),

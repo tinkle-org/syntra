@@ -8,6 +8,15 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+ARTIFACTS = {
+    'internal/ffi/libsyntra_linux_amd64.a',
+    'internal/ffi/libsyntra_linux_arm64.a',
+    'internal/ffi/release-provenance.json',
+}
+
+
+def relative_files(directory):
+    return {p.relative_to(directory).as_posix() for p in directory.rglob('*') if p.is_file()}
 
 
 class GenerateGoTests(unittest.TestCase):
@@ -25,9 +34,11 @@ class GenerateGoTests(unittest.TestCase):
             cmd = [sys.executable, str(repo / 'scripts/generate-go.py')]
             subprocess.run([*cmd, '--write'], cwd=repo, check=True, capture_output=True)
             sdk = repo / 'gen/go'
-            for output in sdk.rglob('*'):
-                if output.is_file():
-                    self.assertEqual(output.read_bytes(), (ROOT / 'gen/go' / output.relative_to(sdk)).read_bytes(), output)
+            checkout = ROOT / 'gen/go'
+            generated = relative_files(sdk)
+            self.assertEqual(generated, relative_files(checkout) - ARTIFACTS)
+            for name in sorted(generated):
+                self.assertEqual((sdk / name).read_bytes(), (checkout / name).read_bytes(), name)
             (sdk / 'syntra_gen.go').write_text('// stale output\n')
             for extra, expected in ((False, 'stale generated Go files'), (True, 'unexpected files')):
                 if extra:

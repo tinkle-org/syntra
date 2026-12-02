@@ -96,7 +96,7 @@ def crate_sources(p, prefix):
         yield f'{label}: {path}', uncomment(excerpt(root / path, start, end))
     if p['name'] == 'libsqlite3-sys':
         c = root / 'sqlite3/sqlite3.c'
-        version, = re.findall(r'^#define SQLITE_VERSION +"([\d.]+)"$', c.read_text(), re.M)
+        version, = re.findall(r'^#define SQLITE_VERSION +"([\d.]+)"$', c.read_text(encoding='utf-8'), re.M)
         yield (f'{label}: bundled SQLite {version} (public domain), sqlite3/sqlite3.c',
                uncomment(excerpt(c, 'The author disclaims copyright', 'never taking more than you give.')))
 
@@ -108,13 +108,13 @@ def runtime_sources(lib, doc):
     text = html.unescape(re.sub('<[^>]*>', '', report.rsplit('<h2', 1)[0]))
     yield 'Rust: COPYRIGHT-library.html (in-tree files)', '\n'.join(line.strip() for line in text.splitlines() if line.strip())
     for name in ('MIT', 'Apache-2.0', 'Unicode-3.0', 'BSD-2-Clause'):
-        yield f'Rust: licenses/{name}.txt', (doc / f'licenses/{name}.txt').read_text()
+        yield f'Rust: licenses/{name}.txt', (doc / f'licenses/{name}.txt').read_text(encoding='utf-8')
     # library/vendor contains other targets and test dependencies. graph() covers the selected
     # registry sources; these are the additional in-tree projects incorporated into std/core.
     for directory in ('backtrace', 'compiler-builtins', 'compiler-builtins/libm', 'portable-simd',
                       'portable-simd/crates/core_simd', 'stdarch', 'stdarch/crates/core_arch'):
         for f in sorted((lib / directory).glob('LICENSE*')):
-            yield f'Rust: library/{f.relative_to(lib)}', f.read_text()
+            yield f'Rust: library/{f.relative_to(lib)}', f.read_text(encoding='utf-8')
     for path, start, end in [
         ('core/src/slice/memchr.rs', 'Original implementation', 'Nicolas Koch'),
         ('std/src/sync/mpmc/mod.rs', 'The implementation comes from', 'DEALINGS IN THE SOFTWARE.'),

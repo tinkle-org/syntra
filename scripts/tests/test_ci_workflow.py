@@ -137,7 +137,14 @@ class CiWorkflowTests(unittest.TestCase):
     def test_parser_failure_upload_is_short_lived_and_allowlisted(self):
         workflow = yaml.load((ROOT / '.github/workflows/parser-checks.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        upload, = [s for s in workflow['jobs']['parsers']['steps'] if 'upload-artifact' in s.get('uses', '')]
+        steps = workflow['jobs']['parsers']['steps']
+        checks, = [s for s in steps if s.get('id') == 'checks']
+        self.assertNotIn('if', checks)
+        self.assertNotIn('continue-on-error', checks)
+        self.assertIn('python3 fuzz/check.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"',
+                      checks['run'].splitlines())
+        upload, = [s for s in steps if 'upload-artifact' in s.get('uses', '')]
+        self.assertLess(steps.index(checks), steps.index(upload))
         self.assertEqual(upload['if'], "failure() && steps.checks.outcome == 'failure' && steps.checks.outputs.replay == 'true'")
         self.assertEqual(upload['with']['retention-days'], '1')
         self.assertEqual(upload['with']['path'].splitlines(), [

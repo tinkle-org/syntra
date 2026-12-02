@@ -70,10 +70,13 @@ int32_t syntra_listener_close(syntra_listener_t *);
  * accept concurrent calls. Successful close is idempotent. wait/call/close may
  * block the calling thread; probe is borrowed only until return and returns
  * 0 to keep waiting, -20 for cancellation or -21 for an expired deadline.
- * Closing starts cleanup even if the probe is already cancelled. A same-owner
- * close from its client probe or server dispatch callback signals stop and
- * returns SHUTDOWN_INCOMPLETE instead of joining itself. Join from outside
- * that callback. An OK close on a retired ID means nothing remains to close.
+ * Both close functions start cleanup for a live owner before checking the probe.
+ * When reaching the wait path, a NULL probe returns INVALID without joining;
+ * retry with a non-NULL probe to observe cleanup. Client close from within an
+ * SDK client probe, or server close from its own dispatch thread, returns
+ * SHUTDOWN_INCOMPLETE without checking the probe. Join from outside the callback.
+ * Close on a retired ID returns OK without checking the probe; server close
+ * reports an already-recorded terminal failure once without checking it either.
  * All callbacks must return promptly and must not unwind across the ABI. */
 #define SYNTRA_SDK_CANCELLED (-20)
 #define SYNTRA_SDK_DEADLINE (-21)
@@ -97,6 +100,11 @@ int32_t syntra_sdk_client_close(uint64_t id, uintptr_t ctx, syntra_sdk_probe_fn 
 typedef uintptr_t (*syntra_sdk_start_fn)(uintptr_t, uint64_t, uint64_t, syntra_view_t, syntra_view_t);
 typedef void (*syntra_sdk_drop_fn)(uintptr_t);
 int32_t syntra_sdk_listen(const syntra_listener_config_t *config, uintptr_t handlers, syntra_sdk_start_fn start, syntra_sdk_drop_fn finish_cookie, syntra_sdk_drop_fn drop_owner, uint64_t *id, uint16_t *port);
+/* Same result rules as syntra_listener_complete, except a completion candidate
+ * that would return INVALID is replaced with a Core INTERNAL reply. For a taken
+ * token this still acknowledges stopped work and releases its lease: OK means
+ * completion was accepted, not delivered; STALE means unknown/already
+ * consumed, or a late acknowledgment with no result delivered. */
 int32_t syntra_sdk_complete(uint64_t id, uint64_t token, int32_t rpc_code, syntra_view_t result);
 int32_t syntra_sdk_server_close(uint64_t id, uintptr_t ctx, syntra_sdk_probe_fn probe);
 #ifdef __cplusplus
