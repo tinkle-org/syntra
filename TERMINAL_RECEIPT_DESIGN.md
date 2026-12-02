@@ -201,10 +201,9 @@ granularity and documents coarser resolution on some platforms, including Window
 the former 1 ms bound left only 0.5 ms, below even the documented granularity.
 This conservative floor is not a real-time scheduling guarantee or a DB latency
 allowance: timer delay plus read completion must fit the remaining prior freshness.
-For example, the deterministic idle regression models a 15 ms late wake at the
-minimum (65 ms between prompt reads) for six intervals. The real TCP regression
-also keeps a native-clock connection idle for 350 ms before retirement. Neither
-establishes a universal platform latency bound.
+The idle tests use real encrypted TCP and a shared, test-driven elapsed clock.
+They observe an authority read after each of six 65 ms intervals, modeling a
+15 ms late wake at the minimum bound without relying on OS scheduling latency.
 A new read must finish before prior freshness expires and the operation cutoff;
 a late read cannot renew stale authority. Future construction and polling must
 not block the executor.
@@ -390,8 +389,12 @@ withdrawal evidence.
 Fake elapsed sources and paused time drive runtime cases. The partial-ordinary-
 frame success regression uses reservation notification and a driven elapsed clock
 over real encrypted TCP. Its separate exact-cutoff case keeps authority fresh at
-50 ms and proves partial output aborts with zero commits. Native idle tests cover
-minimum-bound refresh and expiry independently of successful retirement.
+50 ms and proves partial output aborts with zero commits.
+
+After the six idle refreshes, one connection delivers the exact receipt and
+retires. A separate connection fails closed at the exact 100 ms freshness
+boundary: a late refresh cannot revive authority, and no commit occurs. The
+immediate receipt test still uses the native clock.
 
 Native TCP fixtures use in-memory authority and establish SDK integration, not
 durable database behavior, application acceptance, platform suspend behavior or
