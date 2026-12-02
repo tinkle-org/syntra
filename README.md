@@ -490,8 +490,8 @@ cargo deny --locked check advisories licenses sources
 
 CI uses Rust **1.89.0**. Root tests and benchmarks require no Docker. PR/main CI
 runs formatting, clippy, locked tests, FFI contract, WASM compile,
-generation drift and security jobs. Native macOS validation and the isolated
-Windows runtime `file-store` tests are both required.
+generation drift and security jobs. The full native compatibility suites on
+macOS and Windows are both required.
 Scheduled validation periodically rechecks Linux, macOS and Windows and adds
 coverage and vulnerability scans. See [CONTRIBUTING.md](CONTRIBUTING.md),
 [crates/syntra-integration/README.md](crates/syntra-integration/README.md)

@@ -172,9 +172,9 @@ cancel for PRs):
 
 - `CI` – PR/main validation (`clippy`, `rust`, `generated-rust`,
   `manifest-cases`, `package`, `security`, `actionlint`, `dependency-review`,
-  aggregator `required`), including required macOS native validation and the
-  isolated Windows runtime `file-store` tests. `fmt` is
-  informational. Require `required` in the main-branch ruleset.
+  aggregator `required`), including full native compatibility tests on macOS and
+  Windows. PR/main CI and scheduled validation call the same Windows workflow.
+  `fmt` is informational. Require `required` in the main-branch ruleset.
 - `Scheduled` – periodic Linux/macOS/Windows validation rechecks, coverage and
   vulnerability scans (does not gate PR/main validation).
 - `Integration` – separate Docker-based connectivity checks; see

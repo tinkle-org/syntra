@@ -34,6 +34,8 @@ class CiWorkflowTests(unittest.TestCase):
             (ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
         cls.scheduled = yaml.load(
             (ROOT / ".github/workflows/scheduled.yml").read_text(), Loader=yaml.BaseLoader)
+        cls.windows = yaml.load(
+            (ROOT / ".github/workflows/native-windows.yml").read_text(), Loader=yaml.BaseLoader)
         cls.steps = cls.workflow["jobs"]["rust"]["steps"]
 
     def test_pr_and_main_run_the_same_required_native_checks(self):
@@ -174,7 +176,7 @@ class CiWorkflowTests(unittest.TestCase):
         """Require identical ordered native commands with no optional jobs or steps."""
         for workflow, job_id in ((self.workflow, "native-macos"),
                                  (self.scheduled, "compat-macos"),
-                                 (self.scheduled, "compat-windows")):
+                                 (self.windows, "windows")):
             with self.subTest(job=job_id):
                 job = workflow["jobs"][job_id]
                 self.assertNotIn("if", job)
@@ -188,18 +190,16 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in runs:
                     self.assertTrue(step["name"])
                     self.assertEqual(len(step["run"].strip().splitlines()), 1)
-                    if job_id == "compat-windows":
-                        self.assertEqual(step["shell"], "pwsh")
 
-    def test_windows_ci_runs_the_isolated_file_store_suite(self):
-        job = self.workflow["jobs"]["windows-file-store"]
+    def test_windows_suite_is_shared_by_pr_and_scheduled_validation(self):
+        call = {"uses": "./.github/workflows/native-windows.yml"}
+        self.assertEqual(self.workflow["jobs"]["native-windows"], call)
+        self.assertEqual(self.scheduled["jobs"]["compat-windows"], call)
+        self.assertEqual(self.windows["on"], "workflow_call")
+        self.assertEqual(self.windows["permissions"], {"contents": "read"})
+        job = self.windows["jobs"]["windows"]
         self.assertEqual(job["runs-on"], "windows-2022")
-        for gate in [job, *job["steps"]]:
-            self.assertNotIn("if", gate)
-            self.assertNotIn("continue-on-error", gate)
-        self.assertEqual([s["run"] for s in job["steps"] if "run" in s], [
-            "cargo test --locked -p syntra-runtime --no-default-features --features file-store",
-        ])
+        self.assertEqual(job["defaults"]["run"]["shell"], "pwsh")
 
     def test_macos_ci_job_uses_pinned_actions_and_minimal_permissions(self):
         """Check the macOS runner, timeout, permissions, and pinned actions and toolchain."""
@@ -218,7 +218,8 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_workflow_toolchains_and_cache_keys_are_migrated(self):
         """Require the migrated toolchain and cache keys in both workflows."""
-        for name, workflow in (("ci", self.workflow), ("scheduled", self.scheduled)):
+        for name, workflow in (("ci", self.workflow), ("scheduled", self.scheduled),
+                               ("native-windows", self.windows)):
             with self.subTest(workflow=name):
                 self.assertNotIn("1.88", (ROOT / f".github/workflows/{name}.yml").read_text())
                 self.assertEqual(workflow["env"]["RUSTUP_TOOLCHAIN"], "1.89.0")
@@ -255,12 +256,12 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(required["if"], "always()")
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
-            "clippy", "rust", "native-macos", "windows-file-store", "generated-rust", "manifest-cases",
+            "clippy", "rust", "native-macos", "native-windows", "generated-rust", "manifest-cases",
             "package", "security", "parser-checks", "actionlint", "dependency-review",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        for job in ("rust", "native-macos", "windows-file-store", "generated-rust", "manifest-cases", "parser-checks", "security"):
+        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}

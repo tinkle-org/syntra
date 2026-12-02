@@ -112,45 +112,7 @@ jobs:
       # compatibility jobs exercise Rust tests, not the C compiler/symbol ABI.
 
   compat-windows:
-    name: native compat (windows)
-    runs-on: windows-2022
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
-        with:
-          toolchain: "1.89.0"
-      - name: Locked default-members tests
-        run: cargo test --locked
-        shell: pwsh
-      - name: Locked workspace tests
-        run: cargo test --locked --workspace
-        shell: pwsh
-      - name: Isolated HTTP carrier tests
-        run: cargo test --locked -p syntra-net --no-default-features --features http
-        shell: pwsh
-      - name: Managed HTTP and proxy routes
-        run: cargo test --locked -p syntra-net --no-default-features --features managed,http,proxy --test http_connections --test network_http --test routes
-        shell: pwsh
-      - name: Managed WebSocket and proxy routes
-        run: cargo test --locked -p syntra-net --no-default-features --features managed,websocket,proxy --test network_websocket --test routes
-        shell: pwsh
-      - name: Explicit native transport and enrollment tests
-        run: cargo test --locked -p syntra-net --no-default-features --features managed,proxy,tls-rustls,native-enrollment,http
-        shell: pwsh
-      - name: Runtime file-store tests
-        run: cargo test --locked -p syntra-runtime --no-default-features --features file-store
-        shell: pwsh
-      - name: Production FFI tests
-        run: cargo test --locked -p syntra-ffi --no-default-features --features production
-        shell: pwsh
-      - name: Test-fixture FFI tests
-        run: cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-        shell: pwsh
+    uses: ./.github/workflows/native-windows.yml
 
   coverage:
     name: coverage baseline (informational)
