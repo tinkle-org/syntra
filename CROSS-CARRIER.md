@@ -209,7 +209,7 @@ cargo test --locked -p syntra-net --no-default-features --features cross-carrier
 cargo test --locked -p syntra-net --no-default-features --features cross-carrier-candidate,managed,websocket,http,proxy --lib --test cross_carrier --test routes --test network --test network_http --test proxy --test tls_provider
 cargo test --locked -p syntra-net --no-default-features --features cross-carrier-candidate,native-enrollment --lib
 python3 scripts/cargo_contracts.py cross-carrier-candidate
-python3 crates/syntra-net/tests/target_contract.py
+python3 rust/net/tests/target_contract.py
 ```
 
 The managed example runs on an ordinary thread, deliberately times out one local

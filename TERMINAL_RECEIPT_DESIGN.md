@@ -10,7 +10,7 @@ client acknowledgement, and loss never restores authority or permits replay.
 
 Override `syntra_net::pump::AuthenticatorFactory::terminal_receipt(identity)` to
 return `Some(syntra_runtime::terminal::Policy)` for the intended verified binding.
-The default returns `None`. In `crates/syntra-net/src/pump.rs`, the factory runs
+The default returns `None`. In `rust/net/src/pump.rs`, the factory runs
 with the confirmed `VerifiedIdentity`; bind the adapter to that exact
 scope/enrollment, not to untrusted request metadata.
 
@@ -73,7 +73,7 @@ every superseding denial in the typed adapter. Method authorization still runs.
 
 ## Return the handler outcome promptly
 
-Override `Handler::handle_with_context` in `crates/syntra-runtime/src/host.rs`.
+Override `Handler::handle_with_context` in `rust/runtime/src/host.rs`.
 It receives the SDK-created `RequestContext` and execution lease. Existing
 handlers default to `handle_with_execution`; forwarding adapters must preserve
 that context and lease path. `AllowAll` forwards it, but is not a production
@@ -116,8 +116,8 @@ constructed from public request IDs or transferred to a new connection.
 
 ## Implement fresh typed authority
 
-`crates/syntra-runtime/src/host_terminal.rs` defines the public API, re-exported as
-`syntra_runtime::terminal` by `crates/syntra-runtime/src/lib.rs`:
+`rust/runtime/src/host_terminal.rs` defines the public API, re-exported as
+`syntra_runtime::terminal` by `rust/runtime/src/lib.rs`:
 
 - `Authority::observe(Option<Transition>) -> BoxFuture<'_, Observation>` starts a
   fresh authoritative read. `None` requests ordinary pre-reservation validity.
@@ -217,8 +217,8 @@ read lock; an expired interval or published denial cannot be repaired by a read.
 
 ## Fencing, full-frame barrier, and handoff
 
-The runtime coordinator in `crates/syntra-runtime/src/host_terminal.rs` and native
-pump in `crates/syntra-net/src/pump.rs` implement this sequence:
+The runtime coordinator in `rust/runtime/src/host_terminal.rs` and native
+pump in `rust/net/src/pump.rs` implement this sequence:
 
 1. Validate policy, native TCP support, call ownership, revision, time, and size.
 2. Recheck the same frame limit and encode **every** candidate success `Frame`
@@ -350,11 +350,11 @@ cargo +1.89.0 test --locked -p syntra-net --no-default-features --features tcp
 cargo +1.89.0 test --locked --workspace
 ```
 
-Runtime coverage includes `crates/syntra-runtime/src/host_terminal.rs`,
-`crates/syntra-runtime/tests/terminal_receipt.rs`, and
-`crates/syntra-runtime/src/host_recovery_tests.rs`. Native coverage is in
-`crates/syntra-net/tests/terminal_receipt.rs` and
-`crates/syntra-net/src/pump/terminal_failure_tests.rs`. These exercise:
+Runtime coverage includes `rust/runtime/src/host_terminal.rs`,
+`rust/runtime/tests/terminal_receipt.rs`, and
+`rust/runtime/src/host_recovery_tests.rs`. Native coverage is in
+`rust/net/tests/terminal_receipt.rs` and
+`rust/net/src/pump/terminal_failure_tests.rs`. These exercise:
 
 - Exact/private ownership, stable newer revisions, and disabled/unsupported preflight.
   An encrypted TCP peer receives a 1,024-byte result for `u64::MAX`; a policy

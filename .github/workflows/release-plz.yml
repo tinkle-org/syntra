@@ -128,8 +128,13 @@ jobs:
           cargo test --locked -p syntra-ffi --no-default-features --features production
           cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
           cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
-          python3 crates/syntra-net/tests/target_contract.py
-          python3 crates/syntra-ffi/tests/build_contract.py
+          # Manual retries validate the selected release commit, which can predate a crate move.
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          manifest() { jq -er --arg name "$1" '.packages[] | select(.name == $name) | .manifest_path' <<<"$metadata"; }
+          net=$(manifest syntra-net)
+          ffi=$(manifest syntra-ffi)
+          python3 "${net%/*}/tests/target_contract.py"
+          python3 "${ffi%/*}/tests/build_contract.py"
       - name: Dependency security policy
         run: |
           cargo install --locked cargo-deny --version 0.20.2
@@ -212,7 +217,7 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Sync the fuzz workspace lockfile on the generated release PR
+      - name: Sync both fuzz workspace lockfiles on the generated release PR
         if: steps.release-pr.outputs.prs_created == 'true'
         shell: bash
         env:
@@ -228,12 +233,16 @@ jobs:
           ' >/dev/null
           git switch --detach "$head"
           rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 update --workspace --manifest-path fuzz/Cargo.toml
-          cargo +1.89.0 fetch --locked --manifest-path fuzz/Cargo.toml
-          if git diff --quiet -- fuzz/Cargo.lock; then exit 0; fi
+          cargo +1.89.0 update --workspace --manifest-path rust/core/fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path rust/core/fuzz/Cargo.toml
+          cargo +1.89.0 update --workspace --manifest-path rust/runtime/fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path rust/runtime/fuzz/Cargo.toml
+          if git diff --quiet -- rust/core/fuzz/Cargo.lock rust/runtime/fuzz/Cargo.lock; then exit 0; fi
           # shellcheck disable=SC2016 # The variables in the mutation belong to GraphQL.
-          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $lock:Base64String!) {
+          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $core:Base64String!, $runtime:Base64String!) {
             createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$head,
-              message:{headline:"chore(release): sync fuzz workspace lockfile"},
-              fileChanges:{additions:[{path:"fuzz/Cargo.lock",contents:$lock}]}}) { commit { oid } }
-          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" -f lock="$(base64 -w0 fuzz/Cargo.lock)"
+              message:{headline:"chore(release): sync fuzz workspace lockfiles"},
+              fileChanges:{additions:[{path:"rust/core/fuzz/Cargo.lock",contents:$core},
+                                      {path:"rust/runtime/fuzz/Cargo.lock",contents:$runtime}]}}) { commit { oid } }
+          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" \
+             -f core="$(base64 -w0 rust/core/fuzz/Cargo.lock)" -f runtime="$(base64 -w0 rust/runtime/fuzz/Cargo.lock)"

@@ -1,11 +1,13 @@
 """Exercise the parser runner's input and retention policy without building Rust."""
 
 from contextlib import redirect_stdout
+from importlib import import_module
 import io
 import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,10 +15,35 @@ from unittest.mock import patch
 if os.name != "posix":
     raise unittest.SkipTest("the parser runner uses POSIX resource limits")
 
-from fuzz import check
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+check = import_module("check-fuzz")
 
 
 class ParserChecks(unittest.TestCase):
+    def test_runner_fetches_each_lock_then_builds_offline_and_runs_all_targets(self):
+        host = "x86_64-unknown-linux-gnu"
+        root = Path(__file__).resolve().parents[2]
+        with patch.object(sys, "argv", ["check-fuzz.py", "60"]), patch.dict(os.environ), \
+                patch.object(os, "chdir") as chdir, patch.object(os, "umask"), \
+                patch.object(check.resource, "setrlimit"), \
+                patch.object(subprocess, "check_output", side_effect=[f"cargo-fuzz {check.TOOL}", host]), \
+                patch.object(subprocess, "run") as build, patch.object(check, "run_target") as run:
+            check.main()
+        chdir.assert_called_once_with(root)
+        self.assertEqual(len(build.call_args_list), 4)
+        for i, workspace in enumerate((root / "rust/core/fuzz", root / "rust/runtime/fuzz")):
+            fetch, offline = build.call_args_list[2 * i:2 * i + 2]
+            self.assertEqual(fetch.args[0], ["cargo", "fetch", "--locked"])
+            self.assertEqual(offline.args[0], ["cargo", "fuzz", "build", "--fuzz-dir", ".",
+                                              "--target-dir", "target", "--target", host])
+            for command in (fetch, offline):
+                self.assertEqual(command.kwargs["cwd"], workspace)
+                self.assertTrue(command.kwargs["check"])
+            self.assertEqual(offline.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(offline.kwargs["env"]["RUSTUP_TOOLCHAIN"], check.NIGHTLY)
+        self.assertEqual([call.args for call in run.call_args_list],
+                         [(name, host, 60, False, None) for name in ("frame", "stream", "recovery")])
+
     def test_only_large_frame_mode_adds_full_length_requests(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("frame", "stream", "recovery"):
@@ -40,14 +67,18 @@ class ParserChecks(unittest.TestCase):
                         self.assertTrue(path.read_bytes() == header + b"\xa5" * size)
 
     def test_only_failed_run_with_an_emitted_unit_is_retained(self):
-        for status, emitted in ((0, True), (1, False), (1, True)):
-            with self.subTest(status=status, emitted=emitted), tempfile.TemporaryDirectory() as tmp:
+        host = "x86_64-unknown-linux-gnu"
+        for name, status, emitted in (("frame", 0, True), ("stream", 1, False),
+                                      ("frame", 1, True), ("recovery", 1, True)):
+            workspace = "rust/runtime/fuzz" if name == "recovery" else "rust/core/fuzz"
+            limit = 1048577 if name == "frame" else 4096
+            with self.subTest(name=name, status=status, emitted=emitted), tempfile.TemporaryDirectory() as tmp:
                 dest, output = Path(tmp) / "replay", Path(tmp) / "step-output"
                 console = io.StringIO()
 
                 def fake_target(argv, *, cwd, stdout, stderr, timeout, env):
-                    self.assertEqual(argv[0].name, "frame")
-                    self.assertIn("-max_len=1048577", argv)
+                    self.assertEqual(argv[0], check.ROOT / workspace / "target" / host / "release" / name)
+                    self.assertIn(f"-max_len={limit}", argv)
                     self.assertIn("-timeout=5", argv)
                     self.assertIn("-rss_limit_mb=2048", argv)
                     self.assertEqual(timeout, 31)
@@ -64,9 +95,9 @@ class ParserChecks(unittest.TestCase):
                         patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), redirect_stdout(console):
                     if status:
                         with self.assertRaisesRegex(SystemExit, "raw output withheld"):
-                            check.run_target("frame", "x86_64-unknown-linux-gnu", 1, True, dest)
+                            check.run_target(name, host, 1, True, dest)
                     else:
-                        check.run_target("frame", "x86_64-unknown-linux-gnu", 1, True, dest)
+                        check.run_target(name, host, 1, True, dest)
                 self.assertNotIn("raw log", console.getvalue())
                 if not (status and emitted):
                     self.assertFalse(dest.exists())
@@ -76,7 +107,8 @@ class ParserChecks(unittest.TestCase):
                 self.assertEqual({p.name for p in dest.iterdir()}, {"input.bin", "replay.txt"})
                 self.assertEqual((dest / "input.bin").read_bytes(), b"\x00unit\xff")
                 replay = (dest / "replay.txt").read_text()
-                for text in ("a" * 40, check.NIGHTLY, check.TOOL, 'release/frame "$INPUT" -runs=1'):
+                for text in ("a" * 40, check.NIGHTLY, check.TOOL, f"\ncd {workspace}\n",
+                             f'./target/{host}/release/{name} "$INPUT" -runs=1'):
                     self.assertIn(text, replay)
                 self.assertNotIn("raw log", replay)
                 self.assertEqual(output.read_text(), "replay=true\n")

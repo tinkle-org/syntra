@@ -76,11 +76,11 @@ python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
 cargo clippy --locked --workspace --all-targets -- --no-deps
 cargo test --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-python3 crates/syntra-ffi/tests/build_contract.py
+python3 rust/bridge/ffi/tests/build_contract.py
 cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
 cargo check --locked -p syntra-core --no-default-features --features http-candidate --lib --target wasm32-unknown-unknown
-python3 crates/syntra-net/tests/target_contract.py
-sh crates/syntra-core/tests/run-kernel-browser.sh
+python3 rust/net/tests/target_contract.py
+sh rust/core/tests/run-kernel-browser.sh
 git diff --check
 ```
 
@@ -144,14 +144,18 @@ findings. See [the security policy](.github/SECURITY.md) for private vulnerabili
 
 Fuzz and negative tests:
 
-The isolated [parser checks](fuzz/README.md) use cargo-fuzz with AddressSanitizer.
-The frame target compares structurally admitted raw requests and generated legal
-requests with Prost. PRs and `main` cap inputs at 4 KiB and run for 60 seconds
-per target. Scheduled runs use 900 seconds per target; `--large-frame` raises
-only the frame input cap to 1 MiB + 1 byte. See the
-[failure replay instructions](fuzz/README.md#retain-and-replay-a-failure)
-for the one-day synthetic artifact and local `--failure-dir` usage. CI also checks
-`fuzz/Cargo.lock` against RustSec and the workspace dependency policy.
+The [parser checks](rust/core/fuzz/README.md) use cargo-fuzz with AddressSanitizer.
+`rust/core/fuzz/` holds the `frame` and `stream` targets and their seeds;
+`rust/runtime/fuzz/` holds `recovery` and its seeds. The frame target compares
+structurally admitted raw requests and generated legal requests with Prost.
+
+From the repository root, run `python3 scripts/check-fuzz.py 60` for the PR and
+`main` checks (60 seconds per target, 4 KiB inputs). The weekly command is
+`python3 scripts/check-fuzz.py 900 --large-frame`; only the frame input cap rises
+to 1 MiB + 1 byte. See the [failure replay instructions](rust/core/fuzz/README.md#retain-and-replay-a-failure)
+for the one-day synthetic artifact and local `--failure-dir` usage. CI checks both
+`rust/core/fuzz/Cargo.lock` and `rust/runtime/fuzz/Cargo.lock` against RustSec and
+the workspace dependency policy.
 
 For request decoder changes, run `cargo test --locked -p syntra-core --test phase2_wire`
 for deterministic parity, varint, and envelope-size cases. Run `codec_vectors`,
@@ -160,7 +164,7 @@ tests when touching their parsers. Keep fixture inputs and expected bytes togeth
 in review; distinguish local parser checks from carrier integration tests.
 
 The exact context/prologue fixture tests cover **public encoding only**, not
-independent Noise cryptographic vectors. The separate [resolver known-answer tests](crates/syntra-core/tests/fixtures/resolver_kats/README.md)
+independent Noise cryptographic vectors. The separate [resolver known-answer tests](rust/core/tests/fixtures/resolver_kats/README.md)
 check published primitive and Noise suite vectors through Syntra's Snow resolver;
 they do not exercise Syntra's wrapped flights or assert interoperability with another SDK.
 Record the source revision and scope of each result. Same-library round trips
@@ -178,7 +182,7 @@ cancel for PRs):
 - `Scheduled` – periodic Linux/macOS/Windows validation rechecks, coverage and
   vulnerability scans (does not gate PR/main validation).
 - `Integration` – separate Docker-based connectivity checks; see
-  [crates/syntra-integration/README.md](crates/syntra-integration/README.md).
+  [rust/integration/README.md](rust/integration/README.md).
 - `Benchmarks` – same-runner Criterion comparisons for source and Cargo build-input changes on `main`,
   covering frame round trips and protected records; see [BENCHMARKS.md](BENCHMARKS.md).
 - `CodeQL` – Rust and Actions analysis. After the initial scan, administrators
@@ -235,7 +239,7 @@ manifest). Preserve source provenance when updating schemas and fixtures.
 
 The `.proto` files in [`proto/syntra/v1`](proto/syntra/v1) restore this
 repository's `syntra.v1` schema from `b99f56b`, before the Bebop change in
-[#54](https://github.com/tinkle-org/syntra-rs/pull/54), with local corrections
+[#54](https://github.com/tinkle-org/syntra/pull/54), with local corrections
 to the schema comments. The checked-in schema is the input for this
 implementation. That revision identifies the schema's
 history; it does not import an external protocol pin, test suite, or verdict.
@@ -255,7 +259,7 @@ interpret, independently of Rust naming.
 resolve locally. Use **Buf CLI 1.59.0** with [`buf.gen.yaml`](buf.gen.yaml),
 which pins `buf.build/community/neoeinstein-prost:v0.4.0`, **revision 1**.
 The Cargo runtime dependency is `prost = "=0.14.6"`. Normal builds
-read [`syntra.v1.rs`](crates/syntra-core/src/generated/syntra.v1.rs) directly.
+read [`syntra.v1.rs`](rust/core/src/generated/syntra.v1.rs) directly.
 Do not hand-edit it. From the repository root, with `buf` on `PATH` and access
 to `buf.build` for remote generation:
 
@@ -305,7 +309,7 @@ with the setup and timing boundary described in [BENCHMARKS.md](BENCHMARKS.md).
 ## Reports and releases
 
 Open ordinary Rust implementation issues and pull requests in
-[`tinkle-org/syntra-rs`](https://github.com/tinkle-org/syntra-rs). Cargo packages
+[`tinkle-org/syntra`](https://github.com/tinkle-org/syntra). Cargo packages
 use the per-package release process in [release-plz.toml](release-plz.toml).
 Release-plz manages per-package changelogs when preparing releases.
 
@@ -315,9 +319,9 @@ and Integration checks to pass before squash-merging. The same check requirement
 applies to the generated release PR, including approving its workflow runs.
 
 On pushes to `main`, Release-plz opens or updates a release PR. The same job
-then updates `fuzz/Cargo.lock` on the generated branch: the standalone parser
-workspace depends on the local core and runtime crates, but Release-plz only
-updates the root workspace lockfile. Review and run checks on the final PR head.
+then synchronizes `rust/core/fuzz/Cargo.lock` and `rust/runtime/fuzz/Cargo.lock`
+on the generated branch. These unpublished workspaces depend on the local crates,
+but Release-plz only updates the root workspace lockfile. Review and run checks on the final PR head.
 With `release_always = false`, publication is attempted only when a release PR merges,
 and requires release validation to pass. The
 release job publishes Cargo packages, creates immutable per-package tags, and

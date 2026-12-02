@@ -57,7 +57,7 @@ class TranscriptionTests(unittest.TestCase):
         self.transport = evidence.FIXTURES / 'transport.yaml'
         self.hello = evidence.FIXTURES / 'ws-no-length-prefix.hex'
         self.corpus = evidence.FIXTURES / 'protobuf-vectors.yaml'
-        self.vectors = Path('tests/interoperability/vectors.rs')
+        self.vectors = Path('rust/tests/interoperability/vectors.rs')
         for rel in (self.transport, self.hello, self.corpus, self.vectors):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(evidence.ROOT / rel, self.root / rel)
@@ -70,6 +70,7 @@ class TranscriptionTests(unittest.TestCase):
         f = self.root / self.transport
         self.assertEqual(report['origins'], {p.as_posix(): evidence.digest((self.root / p).read_bytes())
                                              for p in (self.transport, self.hello, self.corpus)})
+        self.assertEqual(report['source'], self.vectors.as_posix())
         self.assertEqual(report['source_sha256'], evidence.digest((self.root / self.vectors).read_bytes()))
         original = f.read_text()
         for value in ('890670696e672d31', '1005', '1001', '1048576'):
