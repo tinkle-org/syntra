@@ -1,4 +1,5 @@
 /target/
+/gen/go/internal/ffi/libsyntra_linux_*.a
 .DS_Store
 __pycache__/
 *.pyc

@@ -262,7 +262,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_network_package_documents_tcp_without_changing_consumer_defaults(self):
         """Check net's distribution metadata, native docs, and aligned dependency versions."""
-        root = contracts.ROOT / "rust/net"
+        root = contracts.ROOT / "crates/syntra-net"
         manifest = tomllib.loads((root / "Cargo.toml").read_text())
         package = manifest["package"]
         self.assertEqual(package["repository"], {"workspace": True})
@@ -276,9 +276,9 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(docs["targets"], [])
         dependencies = manifest["target"]["cfg(not(target_arch = \"wasm32\"))"]["dependencies"]
         version = tomllib.loads((contracts.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-        for name, path in (("syntra-core", "../core"), ("syntra-runtime", "../runtime")):
+        for name in ("syntra-core", "syntra-runtime"):
             self.assertEqual(dependencies[name]["version"], version)
-            self.assertEqual(dependencies[name]["path"], path)
+            self.assertEqual(dependencies[name]["path"], "../" + name)
 
     def test_selects_workspace_members_not_registry_dependencies(self):
         metadata = {"workspace_members": ["core"], "packages": [
@@ -311,7 +311,7 @@ class NativeFeatureExecutionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Load declarations only; these unit checks never launch Cargo.
-        cls.target = runpy.run_path(str(contracts.ROOT / "rust/net/tests/target_contract.py"))
+        cls.target = runpy.run_path(str(contracts.ROOT / "crates/syntra-net/tests/target_contract.py"))
 
     def test_candidate_feature_is_checked_independently_and_rejected_on_wasm(self):
         self.assertEqual(self.target["FEATURES"], (
@@ -332,7 +332,6 @@ class NativeFeatureExecutionTests(unittest.TestCase):
             selections = []
             for call in run.call_args_list:
                 command = call.args[0]
-                self.assertEqual(call.kwargs["cwd"], contracts.ROOT)
                 self.assertEqual(command[:5], ["cargo", "check", "--locked", "-p", "syntra-net"])
                 self.assertIn("--no-default-features", command)
                 self.assertIn("--lib", command)

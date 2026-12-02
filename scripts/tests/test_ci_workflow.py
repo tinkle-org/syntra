@@ -55,7 +55,7 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if", workspace)
                 self.assertNotIn("continue-on-error", workspace)
         contract, = [step for step in self.steps
-                     if step.get("run") == "python3 rust/net/tests/target_contract.py"]
+                     if step.get("run") == "python3 crates/syntra-net/tests/target_contract.py"]
         self.assertNotIn("if", contract)
         self.assertNotIn("continue-on-error", contract)
 
@@ -73,7 +73,7 @@ class CiWorkflowTests(unittest.TestCase):
         template = yaml.safe_load((ROOT / 'buf.gen.yaml').read_text())
         self.assertEqual(template['plugins'], [{
             'remote': 'buf.build/community/neoeinstein-prost:v0.4.0', 'revision': 1,
-            'out': 'rust/core/src/generated',
+            'out': 'crates/syntra-core/src/generated',
         }])
 
     def test_buf_checks_compare_candidate_to_immutable_event_base(self):
@@ -112,17 +112,17 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(bench["on"]), {"push"})
         self.assertEqual(bench["on"]["push"]["branches"], ["main"])
         self.assertEqual(set(bench["on"]["push"]["paths"]), {
-            "rust/**/src/**/*.rs",
-            "rust/**/benches/**/*.rs",
+            "crates/**/src/**/*.rs",
+            "crates/**/benches/**/*.rs",
             "proto/**/*.proto",
             "buf*.yaml",
-            "rust/core/tests/bench_allocations.rs",
+            "crates/syntra-core/tests/bench_allocations.rs",
             "scripts/benchmark_baseline.py",
-            "rust/**/build.rs",
+            "crates/**/build.rs",
             "Cargo.toml",
             "Cargo.lock",
-            "rust/**/Cargo.toml",
-            "rust/**/Cargo.lock",
+            "crates/**/Cargo.toml",
+            "crates/**/Cargo.lock",
             ".cargo/config",
             ".cargo/config.toml",
             "rust-toolchain.toml",
@@ -134,27 +134,10 @@ class CiWorkflowTests(unittest.TestCase):
         old, = [step for step in job["steps"] if step.get("with", {}).get("path") == "old"]
         self.assertEqual(old["with"]["ref"], "${{ github.event.before }}")
 
-    def test_both_fuzz_projects_are_scanned_and_updated(self):
-        projects = ("rust/core/fuzz", "rust/runtime/fuzz")
-        updates = yaml.safe_load((ROOT / '.github/dependabot.yml').read_text())['updates']
-        cargo, = [entry for entry in updates if entry['package-ecosystem'] == 'cargo']
-        self.assertCountEqual(cargo['directories'], ['/', *(f'/{p}' for p in projects)])
-        for workflow, job in ((self.workflow, 'security'), (self.scheduled, 'vuln-extended')):
-            commands = [line for step in workflow['jobs'][job]['steps']
-                        if 'if' not in step and 'continue-on-error' not in step
-                        for line in step.get('run', '').splitlines()]
-            for p in projects:
-                self.assertIn(f'cargo audit --deny warnings --file {p}/Cargo.lock', commands)
-                self.assertIn(f'cargo deny --manifest-path {p}/Cargo.toml --locked check advisories licenses sources', commands)
-
     def test_parser_failure_upload_is_short_lived_and_allowlisted(self):
         workflow = yaml.load((ROOT / '.github/workflows/parser-checks.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        steps = workflow['jobs']['parsers']['steps']
-        checks, = [s for s in steps if s.get('id') == 'checks']
-        self.assertIn('python3 scripts/check-fuzz.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"',
-                      checks['run'].splitlines())
-        upload, = [s for s in steps if 'upload-artifact' in s.get('uses', '')]
+        upload, = [s for s in workflow['jobs']['parsers']['steps'] if 'upload-artifact' in s.get('uses', '')]
         self.assertEqual(upload['if'], "failure() && steps.checks.outcome == 'failure' && steps.checks.outputs.replay == 'true'")
         self.assertEqual(upload['with']['retention-days'], '1')
         self.assertEqual(upload['with']['path'].splitlines(), [

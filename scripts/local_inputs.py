@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = Path("rust/tests/interoperability/fixtures")
+FIXTURES = Path("tests/interoperability/fixtures")
 
 
 def digest(content):

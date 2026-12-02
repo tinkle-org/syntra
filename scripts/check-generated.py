@@ -11,7 +11,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GENERATED = Path("rust/core/src/generated")
+GENERATED = Path("crates/syntra-core/src/generated")
 VERSION = "1.59.0"
 
 

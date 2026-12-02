@@ -76,11 +76,11 @@ python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
 cargo clippy --locked --workspace --all-targets -- --no-deps
 cargo test --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-python3 rust/bridge/ffi/tests/build_contract.py
+python3 crates/syntra-ffi/tests/build_contract.py
 cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
 cargo check --locked -p syntra-core --no-default-features --features http-candidate --lib --target wasm32-unknown-unknown
-python3 rust/net/tests/target_contract.py
-sh rust/core/tests/run-kernel-browser.sh
+python3 crates/syntra-net/tests/target_contract.py
+sh crates/syntra-core/tests/run-kernel-browser.sh
 git diff --check
 ```
 
@@ -144,18 +144,14 @@ findings. See [the security policy](.github/SECURITY.md) for private vulnerabili
 
 Fuzz and negative tests:
 
-The [parser checks](rust/core/fuzz/README.md) use cargo-fuzz with AddressSanitizer.
-`rust/core/fuzz/` holds the `frame` and `stream` targets and their seeds;
-`rust/runtime/fuzz/` holds `recovery` and its seeds. The frame target compares
-structurally admitted raw requests and generated legal requests with Prost.
-
-From the repository root, run `python3 scripts/check-fuzz.py 60` for the PR and
-`main` checks (60 seconds per target, 4 KiB inputs). The weekly command is
-`python3 scripts/check-fuzz.py 900 --large-frame`; only the frame input cap rises
-to 1 MiB + 1 byte. See the [failure replay instructions](rust/core/fuzz/README.md#retain-and-replay-a-failure)
-for the one-day synthetic artifact and local `--failure-dir` usage. CI checks both
-`rust/core/fuzz/Cargo.lock` and `rust/runtime/fuzz/Cargo.lock` against RustSec and
-the workspace dependency policy.
+The isolated [parser checks](fuzz/README.md) use cargo-fuzz with AddressSanitizer.
+The frame target compares structurally admitted raw requests and generated legal
+requests with Prost. PRs and `main` cap inputs at 4 KiB and run for 60 seconds
+per target. Scheduled runs use 900 seconds per target; `--large-frame` raises
+only the frame input cap to 1 MiB + 1 byte. See the
+[failure replay instructions](fuzz/README.md#retain-and-replay-a-failure)
+for the one-day synthetic artifact and local `--failure-dir` usage. CI also checks
+`fuzz/Cargo.lock` against RustSec and the workspace dependency policy.
 
 For request decoder changes, run `cargo test --locked -p syntra-core --test phase2_wire`
 for deterministic parity, varint, and envelope-size cases. Run `codec_vectors`,
@@ -164,7 +160,7 @@ tests when touching their parsers. Keep fixture inputs and expected bytes togeth
 in review; distinguish local parser checks from carrier integration tests.
 
 The exact context/prologue fixture tests cover **public encoding only**, not
-independent Noise cryptographic vectors. The separate [resolver known-answer tests](rust/core/tests/fixtures/resolver_kats/README.md)
+independent Noise cryptographic vectors. The separate [resolver known-answer tests](crates/syntra-core/tests/fixtures/resolver_kats/README.md)
 check published primitive and Noise suite vectors through Syntra's Snow resolver;
 they do not exercise Syntra's wrapped flights or assert interoperability with another SDK.
 Record the source revision and scope of each result. Same-library round trips
@@ -182,7 +178,7 @@ cancel for PRs):
 - `Scheduled` – periodic Linux/macOS/Windows validation rechecks, coverage and
   vulnerability scans (does not gate PR/main validation).
 - `Integration` – separate Docker-based connectivity checks; see
-  [rust/integration/README.md](rust/integration/README.md).
+  [crates/syntra-integration/README.md](crates/syntra-integration/README.md).
 - `Benchmarks` – same-runner Criterion comparisons for source and Cargo build-input changes on `main`,
   covering frame round trips and protected records; see [BENCHMARKS.md](BENCHMARKS.md).
 - `CodeQL` – Rust and Actions analysis. After the initial scan, administrators
@@ -239,7 +235,7 @@ manifest). Preserve source provenance when updating schemas and fixtures.
 
 The `.proto` files in [`proto/syntra/v1`](proto/syntra/v1) restore this
 repository's `syntra.v1` schema from `b99f56b`, before the Bebop change in
-[#54](https://github.com/tinkle-org/syntra/pull/54), with local corrections
+[#54](https://github.com/tinkle-org/syntra-rs/pull/54), with local corrections
 to the schema comments. The checked-in schema is the input for this
 implementation. That revision identifies the schema's
 history; it does not import an external protocol pin, test suite, or verdict.
@@ -259,7 +255,7 @@ interpret, independently of Rust naming.
 resolve locally. Use **Buf CLI 1.59.0** with [`buf.gen.yaml`](buf.gen.yaml),
 which pins `buf.build/community/neoeinstein-prost:v0.4.0`, **revision 1**.
 The Cargo runtime dependency is `prost = "=0.14.6"`. Normal builds
-read [`syntra.v1.rs`](rust/core/src/generated/syntra.v1.rs) directly.
+read [`syntra.v1.rs`](crates/syntra-core/src/generated/syntra.v1.rs) directly.
 Do not hand-edit it. From the repository root, with `buf` on `PATH` and access
 to `buf.build` for remote generation:
 
@@ -309,7 +305,7 @@ with the setup and timing boundary described in [BENCHMARKS.md](BENCHMARKS.md).
 ## Reports and releases
 
 Open ordinary Rust implementation issues and pull requests in
-[`tinkle-org/syntra`](https://github.com/tinkle-org/syntra). Cargo packages
+[`tinkle-org/syntra-rs`](https://github.com/tinkle-org/syntra-rs). Cargo packages
 use the per-package release process in [release-plz.toml](release-plz.toml).
 Release-plz manages per-package changelogs when preparing releases.
 
@@ -319,12 +315,14 @@ and Integration checks to pass before squash-merging. The same check requirement
 applies to the generated release PR, including approving its workflow runs.
 
 On pushes to `main`, Release-plz opens or updates a release PR. The same job
-then synchronizes `rust/core/fuzz/Cargo.lock` and `rust/runtime/fuzz/Cargo.lock`
-on the generated branch. These unpublished workspaces depend on the local crates,
-but Release-plz only updates the root workspace lockfile. Review and run checks on the final PR head.
-With `release_always = false`, publication is attempted only when a release PR merges,
-and requires release validation to pass. The
-release job publishes Cargo packages, creates immutable per-package tags, and
+then updates `fuzz/Cargo.lock` on the generated branch: the standalone parser
+workspace depends on the local core and runtime crates, but Release-plz only
+updates the root workspace lockfile. Review and run checks on the final PR head.
+
+Ordinary pushes to `main` run validation but skip publication. The Cargo publisher
+requires successful validation and checks out the release-PR squash SHA verified
+by the [source check below](#go-module-releases). Release-plz keeps `release_always = false`.
+The release job publishes Cargo packages, creates immutable per-package tags, and
 creates matching GitHub Releases with changelog notes. `git_release_type = "auto"`
 marks `1.0.0-rc.x` releases as prereleases. Keep GitHub Releases and crates.io
 versions aligned through this one job rather than creating a second release
@@ -390,3 +388,65 @@ missing GitHub metadata repaired automatically.
 Never move existing tags or try to overwrite a published version. There is
 deliberately no workflow-wide concurrency group that could replace a queued
 merge run; only release-PR updates are serialized.
+
+### Go module releases
+
+Edit the [Rust bridge](crates/syntra-ffi/src/) for native behavior, the
+[C headers](crates/syntra-ffi/include/) for the ABI, and the
+[binding generator](crates/syntra-ffi/bindgen/) for the Go API. The generator
+copies the [Go guide](crates/syntra-ffi/bindgen/README.go.md) as the module README,
+along with the root `LICENSE` and the reviewed `crates/syntra-ffi/bindgen/NOTICE`.
+For notice changes, use the pinned builder toolchain and `python3 scripts/go-notices.py --write` first.
+
+`gen/go/` is tracked generated source; do not hand-edit it or commit native archives there.
+After changing the inputs, run these commands from the repository root, before building archives:
+
+```sh
+python3 scripts/generate-go.py --write  # Refresh gen/go/ from the source inputs.
+python3 scripts/generate-go.py --check  # Compare filenames and bytes against fresh output.
+```
+
+The [Go SDK checkout instructions](crates/syntra-ffi/bindgen/README.go.md#test-a-checkout)
+cover branch builds and consumer tests. Keep the public acceptance tests, echo
+example, and interop fixture in the [separate test module](crates/syntra-ffi/tests/go-consumer):
+only that module uses a local `replace` to resolve `github.com/tinkle-org/syntra/go`
+to `gen/go/`. Ordinary pushes and PR builds do not publish the Go
+module. The [Release-plz workflow](.github/workflows/release-plz.yml) publishes
+it in three steps:
+
+1. **Identify the source.** Use GitHub's signed squash merge of the same-repository,
+   bot-authored `release-plz-*` PR into canonical `main`. Leave the signed bot tip
+   intact and keep the PR number at the end of the squash subject (e.g. ` (#52)`).
+   This verifies the merge, not independent approval. A verified retry from before
+   the Go SDK's `go.mod` was first added to `main` is Rust-only. From that addition on,
+   a Go tag requires `workspace.package.version` in the squash's `Cargo.toml` to
+   differ from its parent's value, even for the first Go release. A net-only PR
+   with the same version skips Go. No prior Go tag is required. Use canonical
+   v0/v1 SemVer, including prereleases, without build metadata.
+2. **Package and test.** [The packager](scripts/go_release.py) checks the Actions
+   digests of this run's two tested native artifacts. In a child commit of the verified
+   source, it copies the tracked `gen/go/` tree to the repository-root `go/`,
+   checks the four production headers against `crates/syntra-ffi/include/`, and adds
+   both Linux static archives and `release-provenance.json` under `go/internal/ffi/`.
+   This packaging commit does not land on `main`.
+   Both native runners must resolve its candidate tag from local Git into clean
+   Go caches, compare the module with the tagged tree, and run the external
+   acceptance tests against the download and its vendor copy on Go 1.23.12 / glibc 2.36.
+3. **Publish.** Only after both runners verify the same commit and the gated
+   Cargo release job succeeds does the workflow publish the lightweight
+   `go/vX.Y.Z` Git tag and matching GitHub Release. On retry the Git ref, not the
+   Release's `target_commitish` field, determines the tagged commit. Protect `go/v*` against updates
+   and deletion. The install tests do not check public proxy propagation.
+
+For a transient failure, rerun the failed jobs while the original run's unique
+artifacts are available. Otherwise dispatch **Release-plz** on `main` with
+`release_commit` set to the original release-PR squash's full lowercase SHA,
+subject to the retry requirements above. A retry can create a missing Release
+for an identical tag. If the rebuilt bytes, provenance, tag target, or existing
+Release metadata conflict, stop and inspect; never move a tag or overwrite a release.
+
+Run the packaging regression tests from the repository root:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_go_release.py'
+```
