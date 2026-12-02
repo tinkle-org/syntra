@@ -660,22 +660,30 @@ async fn authoritative_external_unknown_stale_wrong_owner_never_emit_success() {
     }
 }
 /// Owned evidence bridges callback delay without restoring ordinary output permission.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn commit_before_callback_return_is_observed_but_not_sent_early() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(5);
-    let (client, host) = pair(authority.clone(), b"retired".to_vec(), true).await;
+    let (client, host) = controlled_pair_with_clock(
+        authority.clone(),
+        Arc::new(Gate::default()),
+        Some(time.clock.clone()),
+    )
+    .await;
     let conn = client.conn.clone();
     let call = tokio::spawn(async move { conn.call(METHOD, vec![], 2000).await });
-    authority.committed.notified().await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_fixture_signal(&authority.committed, "commit did not start").await;
+    time.advance_watchdog_reads(&authority, &host, 3).await;
     assert!(!host.is_closed(), "own commit is not a generic revocation");
     assert!(!call.is_finished(), "callback completion still required");
     assert!(host.host.notify(b"protected".to_vec()).await.is_err());
     authority.release.notify_one();
+    wait_for_fixture_state(|| call.is_finished(), "commit receipt did not arrive").await;
     assert_eq!(call.await.unwrap().unwrap(), b"retired");
-    closed(&host).await;
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 /// Deadline closes reporting while the retained commit task still holds its lease.
 #[tokio::test]
@@ -1023,6 +1031,28 @@ impl ManualTime {
             })),
         }
     }
+    /// Let the real watchdog run 15 ms late each time, still inside the 100 ms bound.
+    async fn advance_watchdog_reads(
+        &self,
+        authority: &AuthorityFixture,
+        host: &tcp::HostHandle,
+        count: usize,
+    ) {
+        let coordinator = host.host.terminal_coordinator().unwrap();
+        assert_eq!(coordinator.read_timeout(), Duration::from_millis(100));
+        for _ in 0..count {
+            let before = authority.reads.load(Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(65)).await;
+            wait_for_fixture_state(
+                || authority.reads.load(Ordering::SeqCst) > before || host.is_closed(),
+                "watchdog did not refresh",
+            )
+            .await;
+            assert!(!host.is_closed());
+            assert!(coordinator.raw_allowed());
+        }
+    }
+
     /// Cancel and join the ready task before leaving the test runtime.
     async fn finish(mut self) {
         let awake = self.awake.take().unwrap();
@@ -1040,12 +1070,17 @@ impl Drop for ManualTime {
 }
 
 /// Bound fixture progress in wall time even when ManualTime prevents timer advance.
-async fn wait_for_fixture_state(ready: impl Fn() -> bool, message: &str) {
+async fn wait_for_fixture_state(mut ready: impl FnMut() -> bool, message: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "{message}");
         tokio::task::yield_now().await;
     }
+}
+
+async fn wait_for_fixture_signal(signal: &Notify, message: &str) {
+    let mut notified = std::pin::pin!(signal.notified());
+    wait_for_fixture_state(|| notified.as_mut().enable(), message).await;
 }
 
 /// Drive each idle wake 15 ms late without letting OS scheduling spend freshness.
@@ -1059,21 +1094,9 @@ async fn idle_refreshed_pair(
         Some(time.clock.clone()),
     )
     .await;
-    let coordinator = host.host.terminal_coordinator().unwrap();
-    assert_eq!(coordinator.read_timeout(), Duration::from_millis(100));
     // Settle the owner's initial watchdog read at t=0.
     tokio::task::yield_now().await;
-    for _ in 0..6 {
-        let before = authority.reads.load(Ordering::SeqCst);
-        tokio::time::advance(Duration::from_millis(65)).await;
-        wait_for_fixture_state(
-            || authority.reads.load(Ordering::SeqCst) > before || host.is_closed(),
-            "watchdog did not refresh",
-        )
-        .await;
-        assert!(!host.is_closed());
-        assert!(coordinator.raw_allowed());
-    }
+    time.advance_watchdog_reads(&authority, &host, 6).await;
     assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
     (authority, client, host)
 }
@@ -1352,21 +1375,30 @@ async fn partial_receipt_is_not_reencrypted_and_external_denial_aborts_remainder
 }
 
 /// Temporary backpressure resumes the same ciphertext sequence exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn partial_receipt_completes_same_encrypted_stream_after_backpressure() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(0);
     let gate = Arc::new(Gate::default());
-    let (client, host) = controlled_pair(authority.clone(), gate.clone()).await;
+    let (client, host) =
+        controlled_pair_with_clock(authority.clone(), gate.clone(), Some(time.clock.clone())).await;
     gate.pause_after(11);
     let conn = client.conn.clone();
     let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 1000).await });
-    gate.blocked.notified().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_fixture_signal(&gate.blocked, "receipt writer did not block").await;
+    time.advance_watchdog_reads(&authority, &host, 2).await;
+    assert!(
+        !receipt.is_finished(),
+        "partial receipt completed before release"
+    );
     gate.release();
+    wait_for_fixture_state(|| receipt.is_finished(), "receipt did not resume").await;
     assert_eq!(receipt.await.unwrap().unwrap(), b"retired");
-    closed(&host).await;
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
+    assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 
 /// Custom record adapters refuse terminal policy before any handler effects.
