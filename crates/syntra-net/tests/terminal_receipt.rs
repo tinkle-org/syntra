@@ -1048,11 +1048,10 @@ async fn wait_for_fixture_state(ready: impl Fn() -> bool, message: &str) {
     }
 }
 
-/// Prompt authority survives six idle refreshes with a simulated 15 ms wakeup
-/// delay at the minimum policy bound, but a full missed freshness window still fences.
-#[tokio::test(start_paused = true)]
-async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
-    let time = ManualTime::new();
+/// Drive each idle wake 15 ms late without letting OS scheduling spend freshness.
+async fn idle_refreshed_pair(
+    time: &ManualTime,
+) -> (Arc<AuthorityFixture>, tcp::ClientHandle, tcp::HostHandle) {
     let authority = AuthorityFixture::new(0);
     let (client, host) = controlled_pair_with_clock(
         authority.clone(),
@@ -1067,18 +1066,23 @@ async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
     for _ in 0..6 {
         let before = authority.reads.load(Ordering::SeqCst);
         tokio::time::advance(Duration::from_millis(65)).await;
-        let wall_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while authority.reads.load(Ordering::SeqCst) == before && !host.is_closed() {
-            assert!(
-                std::time::Instant::now() < wall_deadline,
-                "watchdog did not refresh"
-            );
-            tokio::task::yield_now().await;
-        }
+        wait_for_fixture_state(
+            || authority.reads.load(Ordering::SeqCst) > before || host.is_closed(),
+            "watchdog did not refresh",
+        )
+        .await;
         assert!(!host.is_closed());
         assert!(coordinator.raw_allowed());
-        assert!(authority.reads.load(Ordering::SeqCst) > before);
     }
+    assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
+    (authority, client, host)
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
+    let time = ManualTime::new();
+    let (authority, client, host) = idle_refreshed_pair(&time).await;
+    let coordinator = host.host.terminal_coordinator().unwrap();
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(
         !coordinator.raw_allowed(),
@@ -1094,23 +1098,19 @@ async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
     time.finish().await;
 }
 
-/// Real idle TCP stays open and completes retirement with native elapsed time.
-/// The driven-clock test above checks minimum-bound refresh counts and expiry.
-#[tokio::test]
-async fn real_idle_minimum_bound_refreshes_before_retirement() {
-    let authority = AuthorityFixture::new(0);
-    let (client, host) = pair(authority.clone(), b"retired".to_vec(), true).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    assert!(!host.is_closed());
-    assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        client.conn.call(METHOD, vec![], 2000).await.unwrap(),
-        b"retired"
-    );
-    closed(&host).await;
+#[tokio::test(start_paused = true)]
+async fn idle_minimum_bound_refreshes_before_retirement() {
+    let time = ManualTime::new();
+    let (authority, client, host) = idle_refreshed_pair(&time).await;
+    let conn = client.conn.clone();
+    let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 2000).await });
+    wait_for_fixture_state(|| receipt.is_finished(), "retirement receipt not received").await;
+    assert_eq!(receipt.await.unwrap().unwrap(), b"retired");
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
     assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 
 /// A full multi-record ordinary frame finishes before commit; queued output is dropped.
