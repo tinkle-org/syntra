@@ -88,7 +88,7 @@ def verify_transcriptions(root=ROOT):
         "CLOSE_CLIENT_WIRE_HEX": close["client_wire_hex"],
         "CLOSE_HOST_WIRE_HEX": close["server_wire_hex"],
     }
-    name = "tests/interoperability/vectors.rs"
+    name = "rust/tests/interoperability/vectors.rs"
     text = regular_file(root, name).decode("utf-8")
     tokens = [token[0] for token in rust_tokens(text)]
     actual = {}

@@ -11,13 +11,13 @@ runtime scheduling and socket policy. Encryption is integral to the protocol. Se
 
 The implementation is experimental and distributed as release-candidate crates.
 No formal conformance or independent security-review verdict is claimed.
-`syntra-rs` owns its wire contract. The historical Protobuf schema from this
-repository's `b99f56b` revision is in [`proto/syntra/v1`](proto/syntra/v1).
+`tinkle-org/syntra` owns its wire contract. The historical Protobuf schema from
+revision `b99f56b` is in [`proto/syntra/v1`](proto/syntra/v1).
 `syntra_core::proto` exposes its prost types, including `Frame`, `RpcRequest`,
 and `RpcResult`. The Rust implementation defines validation, session behavior,
 record protection, and carrier bindings.
 
-**Upgrading from [#54](https://github.com/tinkle-org/syntra-rs/pull/54):** the
+**Upgrading from [#54](https://github.com/tinkle-org/syntra/pull/54):** the
 Bebop and Protobuf encodings are incompatible, but both use wire version **1**.
 Coordinate the switch on clients, hosts, and any application-owned frame pumps.
 There is no format negotiation, dual decoder, or fallback for a mixed deployment.
@@ -63,16 +63,19 @@ a workspace run alone does not prove default feature isolation.
 
 | Crate | APIs / source |
 |---|---|
-| `syntra-core` | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
-| `syntra-runtime` | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
-| `syntra-net` | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
-| `syntra-ffi` | Native C ABI with explicit production and test-fixture modes |
-| `syntra-integration` | Unpublished fixture peer and Docker carrier integration tests |
+| [`syntra-core`](rust/core/) | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
+| [`syntra-runtime`](rust/runtime/) | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
+| [`syntra-net`](rust/net/) | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
+| [`syntra-ffi`](rust/bridge/ffi/) | Native C ABI with explicit production and test-fixture modes |
+| [`syntra-integration`](rust/integration/) | Unpublished fixture peer and Docker carrier integration tests |
+
+Run Cargo commands from the repository root, where `Cargo.toml` and `Cargo.lock`
+live. Shared Rust test sources and fixtures are in [`rust/tests/`](rust/tests/).
 
 For downstream native TCP use, depend on `syntra-net` with `default-features = false`
 and `features = ["tcp"]` when the application owns a Tokio runtime, or select
 `features = ["managed"]` for the library-owned runtime/reconnect lifecycle.
-See the [package README](crates/syntra-net/README.md) for the dependency declaration,
+See the [package README](rust/net/README.md) for the dependency declaration,
 security inputs, and native/WASM boundaries. Pin compatible
 RC versions together when also using core/runtime types directly.
 For `syntra-ws` callers, [Dial and call](#dial-and-call) shows the `syntra-net`
@@ -209,7 +212,7 @@ The opt-in `reconnect` feature's `ReconnectingClient` owns a bounded reconnect
 loop with explicit `ReconnectConfig` and pause/network/wake controls. Its status
 receiver returns owned current-state snapshots, and calls/results are fenced by connection
 generation. `CoreReady` is not recovery readiness, and mutations are never
-automatically replayed. See [the client source contract](crates/syntra-net/src/client.rs)
+automatically replayed. See [the client source contract](rust/net/src/client.rs)
 for fresh connector inputs, retry budgets, failure classification and shutdown.
 
 Dialing has a **15-second total connection attempt budget**, including
@@ -315,10 +318,10 @@ directory on a local NTFS volume. Initialize the store once before restricting
 write access to its parent: the first open must flush the parent even when the
 directory already exists. Later opens do not need parent write access.
 A digest or memory store is not durable-effect evidence.
-See [the persistence source contract](crates/syntra-runtime/src/recovery/persistence.rs)
+See [the persistence source contract](rust/runtime/src/recovery/persistence.rs)
 for ownership and storage assumptions. WASM embedders supply their own durable
 store; the native ABI has a separate
-[typed recovery-client contract](crates/syntra-ffi/include/syntra_recovery.h).
+[typed recovery-client contract](rust/bridge/ffi/include/syntra_recovery.h).
 These APIs do not make automatic mutation replay safe or establish formal conformance.
 The recovery service's `profile_version` fields version this negotiated extension;
 they do not select a different encryption protocol.
@@ -356,8 +359,8 @@ they do not select a different encryption protocol.
 - Request IDs are permanently non-reused and ordered at FIFO enqueue/emission;
   host high-water violations close without an offending-ID result. Pending
   terminal gates check the deadline first; previously selected outcomes stay
-  terminal. See the [core](crates/syntra-core/src/lib.rs) and
-  [runtime](crates/syntra-runtime/src/lib.rs) source contracts.
+  terminal. See the [core](rust/core/src/lib.rs) and
+  [runtime](rust/runtime/src/lib.rs) source contracts.
 
 ## Host-local request budgets
 
@@ -425,7 +428,7 @@ wire message or peer option. See
 
 Default `syntra-ffi` builds export no Syntra C ABI. Select the production
 frame-pump ABI explicitly; its header is
-[`syntra_production.h`](crates/syntra-ffi/include/syntra_production.h).
+[`syntra_production.h`](rust/bridge/ffi/include/syntra_production.h).
 The `production` frame pump uses the shared Initiator/Host runtime and typed recovery client.
 It exposes a low-level plaintext frame boundary, not a complete protected Syntra
 connection. The embedding driver must supply Syntra encrypted establishment,
@@ -444,7 +447,7 @@ cargo build --locked -p syntra-ffi --no-default-features
 cargo build --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-python3 crates/syntra-ffi/tests/build_contract.py
+python3 rust/bridge/ffi/tests/build_contract.py
 ```
 
 `test-fixture` exports the separate blocking loopback ABI for tests only;
@@ -458,8 +461,8 @@ expected FFI WASM rejection for default, fixture, production, and managed-media 
 ```sh
 rustup target add --toolchain 1.89.0 wasm32-unknown-unknown
 cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
-python3 crates/syntra-net/tests/target_contract.py
-sh crates/syntra-core/tests/run-kernel-browser.sh
+python3 rust/net/tests/target_contract.py
+sh rust/core/tests/run-kernel-browser.sh
 ```
 
 Core and runtime support portable WASM embedding. `syntra-net` exposes native
@@ -473,7 +476,7 @@ execute those tests or verify a browser carrier.
 Criterion microbenchmarks isolate framing and channel work from real
 networks; see [BENCHMARKS.md](BENCHMARKS.md) for timing boundaries and
 commands. Container tooling is documented in
-[crates/syntra-integration/README.md](crates/syntra-integration/README.md)
+[rust/integration/README.md](rust/integration/README.md)
 and is not run by root `cargo test --workspace`.
 
 Normal builds use committed Rust bindings; they do not run Buf. For schema
@@ -496,5 +499,5 @@ generation drift and security jobs. The full native compatibility suites on
 macOS and Windows are both required.
 Scheduled validation periodically rechecks Linux, macOS and Windows and adds
 coverage and vulnerability scans. See [CONTRIBUTING.md](CONTRIBUTING.md),
-[crates/syntra-integration/README.md](crates/syntra-integration/README.md)
+[rust/integration/README.md](rust/integration/README.md)
 and [BENCHMARKS.md](BENCHMARKS.md).

@@ -45,7 +45,7 @@ Scope is UTF-8 of 1–255 bytes, preserved without normalization. The exact doma
 is `syntra.1.0`. The complete encoded context is the entire Noise prologue;
 transport records use empty associated data. There is no additional application
 AD or context negotiation. Use the
-[kernel's `Context` encoding and handshake implementation](crates/syntra-core/src/secure_channel/mod.rs)
+[kernel's `Context` encoding and handshake implementation](rust/core/src/secure_channel/mod.rs)
 for field order and validation rather than duplicating byte offsets.
 
 Bootstrap authenticates the pinned server, not an enrolled client principal.
@@ -100,8 +100,8 @@ ordinary APIs do not change carriers after failure. The separately opted-in
 [cross-carrier candidate](#candidate-cross-carrier-failover) permits only explicitly
 provisioned carriers after retryable availability loss; detected trust or protocol
 failure blocks automatic continuation. See the
-[kernel](crates/syntra-core/src/secure_channel/mod.rs) and
-[randomness/crypto resolver](crates/syntra-core/src/secure_channel/resolver.rs).
+[kernel](rust/core/src/secure_channel/mod.rs) and
+[randomness/crypto resolver](rust/core/src/secure_channel/resolver.rs).
 
 ## Records and carriers
 
@@ -176,8 +176,8 @@ For the rustls WSS convenience path, enable `syntra-net`'s `tls-rustls` feature 
 configuration and transport limits. The returned client is ready after protected establishment
 and the message handshake. `connect_with_roots` accepts explicit trust roots;
 `TlsServerSettings::new` and `accept_tls_stream` provide the native server path.
-See the [native module](crates/syntra-net/src/websocket.rs) and
-[record driver](crates/syntra-net/src/pump.rs) for exact signatures and
+See the [native module](rust/net/src/websocket.rs) and
+[record driver](rust/net/src/pump.rs) for exact signatures and
 ownership contracts. This path owns TLS termination directly, checks TLS 1.3 and
 disables early data. Callers must retain and close returned handles.
 
@@ -354,7 +354,7 @@ Native drivers bound the full attempt through message readiness to
 15 seconds, Noise plus encrypted-hello confirmation to 5 seconds, and one frame's
 output across all records to 10 seconds. Current defaults bound next-record waits
 and partial-frame assembly to 30 seconds and carrier teardown to 1 second; consult
-[`pump::Limits`](crates/syntra-net/src/pump.rs) for validation.
+[`pump::Limits`](rust/net/src/pump.rs) for validation.
 The next-record deadline includes idle time, partial carrier prefixes, fragment
 reassembly and control traffic. A partial inner frame gets one absolute assembly
 deadline from its first incomplete authenticated plaintext; trickled records do
@@ -393,12 +393,12 @@ slots and execution leases. Generic initiator notification overflow drops the
 newest item and counts losses; recovery routing has its own bounded inbox.
 Native carrier buffers and process-wide execution/policy budgets are additional
 bounds. See the
-[runtime configuration](crates/syntra-runtime/src/connection.rs),
-[host writer](crates/syntra-runtime/src/host.rs) and driver sources.
+[runtime configuration](rust/runtime/src/connection.rs),
+[host writer](rust/runtime/src/host.rs) and driver sources.
 
 Retain the whole `ClientHandle` or `HostHandle`, not just `conn` or `host` captured
 by an async task: the handle owns the pump. The
-[TCP listener](crates/syntra-net/src/tcp.rs) acquires admission before socket
+[TCP listener](rust/net/src/tcp.rs) acquires admission before socket
 accept and keeps its permit with the stream through establishment and the live
 connection. Keep accepting while driving handshakes concurrently so one slow
 handshake cannot serialize all accepts. WebSocket/WSS accept callers supply their
@@ -417,8 +417,8 @@ or drop signals stop while the runtime retains unfinished task ownership. Inspec
 does not attest that external business effects or execution leases have stopped.
 Timed-out synchronous policy/DNS/root-loading jobs remain accounted for until
 they actually exit; shared worker pools have their own shutdown APIs. See
-[pump ownership](crates/syntra-net/src/pump.rs) and
-[runtime shutdown](crates/syntra-runtime/src/shutdown.rs).
+[pump ownership](rust/net/src/pump.rs) and
+[runtime shutdown](rust/runtime/src/shutdown.rs).
 
 Connection loss, suspension and incomplete shutdown do not prove a remote method
 did not execute. Keep terminal outcomes, external execution leases, durable
@@ -430,7 +430,7 @@ update/recovery extension. They do not make encryption a separately selectable
 protocol. Keep the service schemas and method contracts at their existing source
 boundaries.
 
-The opt-in [reconnecting client](crates/syntra-net/src/client.rs) owns one
+The opt-in [reconnecting client](rust/net/src/client.rs) owns one
 dial loop, fresh connector inputs and generation-fenced calls/results. Requests,
 notifications, keys, cipher state and resume state are never replayed into a
 successor. Outage budgets include paused/offline time. `CoreReady` is not recovery
@@ -439,7 +439,7 @@ restore subscriptions and reconcile durable progress.
 
 ## Enrollment and secret ownership
 
-The opt-in [`native-enrollment` module](crates/syntra-net/src/enrollment.rs)
+The opt-in [`native-enrollment` module](rust/net/src/enrollment.rs)
 provides a bounded SQLite reference store with protected authorization keys,
 rotation/recovery state, tombstones and anchored updates. It requires deployment
 implementations of authenticated time, key protection/cryptographic erasure, an
@@ -454,10 +454,10 @@ protection operations on a bounded blocking executor. Explicit policy permits
 TCP and/or WSS enrollment bindings; WS is not an enrollment binding. Sampling
 helpers alone do not provide collision checks or secure persistence. Independently
 distribute server pins; the
-[pin-update authority](crates/syntra-net/src/enrollment/pins.rs) must not
+[pin-update authority](rust/net/src/enrollment/pins.rs) must not
 learn trust from the connecting peer.
 
-The [enrollment authenticator factory](crates/syntra-net/src/enrollment/authorization.rs)
+The [enrollment authenticator factory](rust/net/src/enrollment/authorization.rs)
 requires the same store for Noise admission and current-validity policy, verifies
 the explicit hello credential through `ApplicationIdentity`, and enforces the
 same principal as the enrollment binding. Credential-less returning devices need
@@ -468,7 +468,7 @@ business effects. There is no supplied enrollment RPC or deployment credential.
 
 `Secret32` is non-cloneable, redacted and zeroized on drop; transient plaintext
 buffers use zeroizing wrappers where owned by the kernel/driver. The
-[crypto resolver](crates/syntra-core/src/secure_channel/resolver.rs) overwrites retained
+[crypto resolver](rust/core/src/secure_channel/resolver.rs) overwrites retained
 DH/cipher keys on destruction, but Snow's internal handshake/KDF scratch copies
 have no erasure API. Runtime messages, application copies, allocator/runtime
 storage and JS/engine copies do not have a complete erasure guarantee. SQLite
@@ -481,7 +481,7 @@ Core and runtime expose portable Rust APIs for WASM. The encryption kernel keeps
 its browser entropy and elapsed-clock support. Embedders own carrier I/O,
 scheduling and lifecycle integration. `syntra-net` has no driver exports on
 wasm32 and rejects its native-only features; the
-[target contract](crates/syntra-net/tests/target_contract.py) checks that boundary.
+[target contract](rust/net/tests/target_contract.py) checks that boundary.
 
 `syntra-ffi` is native-only. Its `production` feature uses shared Initiator/Host
 and recovery code but exposes plaintext frames to an application-owned driver.
@@ -501,7 +501,7 @@ Run the isolated native, WASM, FFI and carrier checks in
 are separate from compilation. Public context fixtures establish encoding
 agreement, not independent cryptographic vectors.
 For separate Noise-suite and primitive checks through Syntra's resolver, see the
-[known-answer fixtures](crates/syntra-core/tests/fixtures/resolver_kats/README.md).
+[known-answer fixtures](rust/core/tests/fixtures/resolver_kats/README.md).
 Record the revision and scope of each [verification result](CONTRIBUTING.md#implementation-evidence).
 A round trip between two instances of this SDK does not establish independent
 interoperability or security review.

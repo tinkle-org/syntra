@@ -4,17 +4,17 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/**/src/**/*.rs'
-      - 'crates/**/benches/**/*.rs'
+      - 'rust/**/src/**/*.rs'
+      - 'rust/**/benches/**/*.rs'
       - 'proto/**/*.proto'
       - 'buf*.yaml'
-      - 'crates/syntra-core/tests/bench_allocations.rs'
+      - 'rust/core/tests/bench_allocations.rs'
       - 'scripts/benchmark_baseline.py'
-      - 'crates/**/build.rs'
+      - 'rust/**/build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/**/Cargo.toml'
-      - 'crates/**/Cargo.lock'
+      - 'rust/**/Cargo.toml'
+      - 'rust/**/Cargo.lock'
       - '.cargo/config'
       - '.cargo/config.toml'
       - 'rust-toolchain.toml'
@@ -47,12 +47,13 @@ jobs:
       - name: Prepare identical harnesses and record environment
         run: |
           mkdir results
-          src=crates/syntra-core
           # Bootstrap the pre-harness baseline on introduction only. Once present,
           # use each revision's own codec API to measure the same named workloads.
           if [[ ! -e old/scripts/benchmark_baseline.py ]]; then
-            cp -R new/$src/benches/{frame_codec.rs,channel.rs,fixtures} old/$src/benches/
-            cp new/$src/tests/bench_allocations.rs old/$src/tests/
+            src=$(python3 new/scripts/benchmark_baseline.py --core-dir new)
+            dst=$(python3 new/scripts/benchmark_baseline.py --core-dir old)
+            cp -R "$src"/benches/{frame_codec.rs,channel.rs,fixtures} "$dst/benches/"
+            cp "$src/tests/bench_allocations.rs" "$dst/tests/"
           fi
           for tree in old new; do
             git -C "$tree" rev-parse HEAD > "results/$tree-revision.txt"
