@@ -4,9 +4,10 @@
 //! ancestors and no hostile same-user/root process replacing paths concurrently.
 //! Unix directories/files must exclude group/other access; on other platforms
 //! the caller MUST provision an equivalent private ACL. Symlinks (including path
-//! ancestors), special files, and Unix hard links are refused. Safe std APIs do
-//! not provide descriptor-relative no-follow traversal on every supported OS;
-//! these checks are not a sandbox against malicious concurrent path replacement.
+//! ancestors), Windows reparse points, special files, and Unix hard links are
+//! refused. Safe std APIs do not provide descriptor-relative no-follow traversal
+//! on every supported OS; these checks are not a sandbox against malicious
+//! concurrent path replacement.
 //!
 //! fs2's kernel advisory exclusive lock is held by a private File for the store's
 //! entire lifetime, including across processes, and explicitly unlocked on drop
@@ -20,6 +21,8 @@
 //! All writers must cooperate.
 //! Do not use this on network/shared filesystems or filesystems without atomic
 //! same-directory replacement, file sync_all, and parent-directory sync_all.
+//! On Windows use a local NTFS volume: MS-FSA §2.1.5.7, product note 80,
+//! distinguishes persisting the directory structure from merely returning success.
 //! Successful commits rely on those primitives and the storage device honoring
 //! flushes. Checksums detect accidental corruption, not malicious modification;
 //! scope hashes are filenames, not authentication or encryption. Data is plaintext.
@@ -131,15 +134,24 @@ impl FileRecoveryStore {
     /// process lock, validate all records and boundedly clean reserved orphan
     /// temps. Existing lock files are normal, not stale-lock errors. Contention,
     /// unsafe paths, or unsupported filesystem primitives return Unavailable.
+    /// First initialization must be able to flush the parent, even if the store
+    /// directory already exists. Reopening an initialized store does not need
+    /// parent write access. Do not pre-create or remove the store's lock file.
     pub fn open(path: impl AsRef<Path>, limits: StoreLimits) -> Result<Self, PersistenceError> {
         limits.validate()?;
         let path = absolute_path(path.as_ref())?;
         let parent = path.parent().ok_or(PersistenceError::Unavailable)?;
+        #[cfg(windows)]
+        check_windows_volume(&path)?;
         check_ancestors(parent)?;
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
+        let parent_handle = match fs::symlink_metadata(&path) {
+            Ok(_) => None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
+                // Acquire the parent handle before mkdir: an ACL that permits
+                // mkdir but not flushing must not leave a half-provisioned store.
+                let parent_handle =
+                    directory_for_sync(parent).map_err(|_| PersistenceError::Unavailable)?;
+                let builder = &mut fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
@@ -148,21 +160,30 @@ impl FileRecoveryStore {
                 builder
                     .create(&path)
                     .map_err(|_| PersistenceError::Unavailable)?;
-                sync_directory(parent).map_err(|_| PersistenceError::Unavailable)?;
+                Some(parent_handle)
             }
             Err(_) => return Err(PersistenceError::Unavailable),
-        }
+        };
         let directory = check_directory(&path)?;
         let lock_path = path.join(LOCK_NAME);
-        let lock = match private_new(&lock_path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        let lock = match fs::symlink_metadata(&lock_path) {
+            Ok(_) => {
                 check_file(&lock_path, &directory)?;
                 OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&lock_path)
                     .map_err(|_| PersistenceError::Unavailable)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Another opener may have done mkdir without flushing its parent.
+                // Publish the permanent lock file only after that entry is durable.
+                match parent_handle {
+                    Some(handle) => handle.sync_all(),
+                    None => sync_directory(parent),
+                }
+                .map_err(|_| PersistenceError::Unavailable)?;
+                private_new(&lock_path).map_err(|_| PersistenceError::Unavailable)?
             }
             Err(_) => return Err(PersistenceError::Unavailable),
         };
@@ -491,6 +512,79 @@ fn absolute_path(path: &Path) -> Result<PathBuf, PersistenceError> {
     }
 }
 
+#[cfg(windows)]
+fn check_windows_volume(path: &Path) -> Result<(), PersistenceError> {
+    use std::{path::Prefix, ptr::null_mut};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            label: *mut u16,
+            label_len: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_name_len: u32,
+        ) -> i32;
+    }
+
+    let mut parts = path.components();
+    let drive = match parts.next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => d,
+            _ => return Err(PersistenceError::Unavailable),
+        },
+        _ => return Err(PersistenceError::Unavailable),
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(PersistenceError::Unavailable);
+    }
+    // No mount-point traversal: check_ancestors rejects all reparse points.
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: root is a live, NUL-terminated wide drive-root path.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if !matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED) {
+        return Err(PersistenceError::Unavailable);
+    }
+    let mut name = [0u16; 32];
+    // SAFETY: optional outputs are null; name is writable for name.len() WCHARs.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 || !name.starts_with(&b"NTFS\0".map(u16::from)) {
+        return Err(PersistenceError::Unavailable);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_ancestors(path: &Path) -> Result<(), PersistenceError> {
+    // parent() stops at the rooted drive, not at the bare drive prefix. Check
+    // the root first, before looking up any children through it.
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|_| PersistenceError::Unavailable)?;
+        if !metadata.is_dir() || is_link(&metadata) {
+            return Err(PersistenceError::Unavailable);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn check_ancestors(path: &Path) -> Result<(), PersistenceError> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -501,6 +595,18 @@ fn check_ancestors(path: &Path) -> Result<(), PersistenceError> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_link(metadata: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(metadata: &Metadata) -> bool {
+    metadata.file_type().is_symlink()
 }
 
 fn check_directory(path: &Path) -> Result<Metadata, PersistenceError> {
@@ -518,7 +624,7 @@ fn check_directory(path: &Path) -> Result<Metadata, PersistenceError> {
 
 fn check_file(path: &Path, directory: &Metadata) -> Result<Metadata, PersistenceError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| PersistenceError::Unavailable)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || is_link(&metadata) {
         return Err(PersistenceError::Unavailable);
     }
     #[cfg(unix)]
@@ -547,8 +653,28 @@ fn private_new(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+#[cfg(windows)]
+fn directory_for_sync(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // CreateFileW needs BACKUP_SEMANTICS for directories; FlushFileBuffers
+    // needs GENERIC_WRITE. Keep normal share modes, including FILE_SHARE_DELETE.
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn directory_for_sync(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+    directory_for_sync(path)?.sync_all()
 }
 
 fn read_exact(file: &mut File, bytes: &mut [u8]) -> Result<(), PersistenceError> {
@@ -611,6 +737,49 @@ mod tests {
         fn drop(&mut self) {
             let _cleanup = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visible_directory_without_lock_still_requires_parent_flush() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let parent = Directory::new();
+        fs::create_dir(&parent.0).unwrap();
+        let path = parent.0.join("store");
+        // Leave the creator at the cut immediately after mkdir, before parent sync.
+        fs::create_dir(&path).unwrap();
+
+        // Deny opening this specific directory for writing, not its children.
+        let deny_parent_write = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(&parent.0)
+                .unwrap()
+        };
+        let guard = deny_parent_write();
+        let missing = parent.0.join("missing");
+        assert_eq!(
+            FileRecoveryStore::open(&missing, StoreLimits::default()).err(),
+            Some(PersistenceError::Unavailable)
+        );
+        assert!(!missing.try_exists().unwrap());
+        assert_eq!(
+            FileRecoveryStore::open(&path, StoreLimits::default()).err(),
+            Some(PersistenceError::Unavailable)
+        );
+        assert!(!path.join(LOCK_NAME).try_exists().unwrap());
+        drop(guard);
+
+        let mut store = FileRecoveryStore::open(&path, StoreLimits::default()).unwrap();
+        store.commit(&scope(), None, snapshot(false)).unwrap();
+        drop(store);
+
+        let _guard = deny_parent_write();
+        let store = FileRecoveryStore::open(&path, StoreLimits::default()).unwrap();
+        assert_eq!(store.load(&scope()).unwrap(), Some(snapshot(false)));
     }
 
     fn scope() -> PersistenceScope {

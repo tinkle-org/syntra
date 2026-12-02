@@ -4,7 +4,7 @@ Run commands from the repository root. **Rust 1.89.0 is the toolchain**;
 the crate MSRV floor of **1.89** is an API/build compatibility constraint,
 not a secure-runtime recommendation. Production binaries must be built with
 a security-patched toolchain. Current dependency versions include
-`snow =0.10.0`, `getrandom 0.3`, `tokio 1`, `tungstenite`/`tokio-tungstenite`
+`snow =0.10.3`, `getrandom 0.4` in core, `tokio 1`, `tungstenite`/`tokio-tungstenite`
 0.30 and `rustls 0.23`. Keep dependency versions and checksums consistent
 unless updating them is part of the change.
 
@@ -172,8 +172,9 @@ cancel for PRs):
 
 - `CI` – PR/main validation (`clippy`, `rust`, `generated-rust`,
   `manifest-cases`, `package`, `security`, `actionlint`, `dependency-review`,
-  aggregator `required`), including required macOS native validation. `fmt` is
-  informational. Require `required` in the main-branch ruleset.
+  aggregator `required`), including full native compatibility tests on macOS and
+  Windows. PR/main CI and scheduled validation call the same Windows workflow.
+  `fmt` is informational. Require `required` in the main-branch ruleset.
 - `Scheduled` – periodic Linux/macOS/Windows validation rechecks, coverage and
   vulnerability scans (does not gate PR/main validation).
 - `Integration` – separate Docker-based connectivity checks; see
