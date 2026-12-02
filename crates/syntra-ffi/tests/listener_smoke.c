@@ -247,11 +247,13 @@ int main(void) {
     uint16_t port;
     assert(syntra_listener_open(0,&cfg,&h,&port) == SYNTRA_ABI_MISMATCH && !h && !port);
     assert(syntra_listener_open(1,NULL,&h,&port) == SYNTRA_INVALID && !h && !port);
+    assert(syntra_listener_open(1,&cfg,NULL,&port) == SYNTRA_INVALID);
     assert(syntra_listener_open(1,&cfg,&h,NULL) == SYNTRA_INVALID && !h);
 #define BAD(field, value) do { syntra_listener_config_t b=cfg; b.field=(value); bad_open(b); } while (0)
     BAD(address,STR("localhost:0")); BAD(scope,STR("\xff")); BAD(epoch,0);
     BAD(address,STR("[::ffff:0.0.0.0]:0"));
     BAD(authorization_key,BUF(zeros)); BAD(private_key,BUF(zeros)); BAD(handle,STR("short"));
+    BAD(handle,((syntra_view_t){NULL,sizeof handle}));
     BAD(credential,STR("")); BAD(credential,((syntra_view_t){NULL,8193}));
     BAD(methods,STR("")); BAD(methods,STR(ECHO "\n")); BAD(methods,STR(ECHO "\n" ECHO));
     BAD(methods,STR(ECHO "\r\n" HOLD)); BAD(methods,STR("*"));
