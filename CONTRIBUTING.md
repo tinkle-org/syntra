@@ -446,14 +446,17 @@ python3 -B -m unittest discover -s scripts/tests -p 'test_*release*.py'
 
 ### Go module releases
 
-Edit the [Rust bridge](rust/bridge/ffi/src/) for native behavior, the
-[C headers](rust/bridge/ffi/include/) for the ABI, and the
-[binding generator](rust/bridge/go/) for the Go API. The generator
-copies the [Go guide](rust/bridge/go/README.go.md) as the module README,
+Edit the [Rust bridge](rust/bridge/ffi/src/) for native behavior and the
+[C headers](rust/bridge/ffi/include/) for the ABI. Handwritten `.go` files live
+directly in [`rust/bridge/go/`](rust/bridge/go/) and are copied byte-for-byte to
+the public [`go/`](go/) module. The ABI glue (`syntra_gen.go`) and Go callbacks
+header (`internal/ffi/syntra_go_callbacks.h`) are still generated.
+
+The generator copies the [Go guide](rust/bridge/go/README.go.md) as the module README,
 along with the root `LICENSE` and the reviewed `rust/bridge/go/NOTICE`.
 For notice changes, use the pinned builder toolchain and `python3 scripts/go-notices.py --write` first.
 
-Root [`go/`](go/) is tracked generated source; do not hand-edit it or commit native archives there.
+Never edit the public `go/` module directly or commit native archives there.
 Run from the repository root before building archives:
 
 ```sh
@@ -462,9 +465,9 @@ python3 scripts/generate-go.py --check  # Compare filenames and bytes against fr
 ```
 
 The [checkout instructions](rust/bridge/go/README.go.md#test-a-checkout) cover building
-the matching native archive. The [Go integration test module](rust/bridge/go/tests/) contains
-public API tests, the echo example, the standalone two-peer gateway, and interop
-fixtures; these do not ship in `go/`. Qualify each affected path against the exact
+the matching native archive. Go consumer tests stay in [`rust/bridge/go/tests/`](rust/bridge/go/tests/),
+along with the echo example, standalone two-peer gateway, and interop fixtures.
+None of these ship in `go/`. Qualify each affected path against the exact
 revision. A local replacement or a same-SDK round trip does not test a published
 module, an older peer, or a consuming application's authorization and recovery policy.
 

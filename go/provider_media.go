@@ -1,3 +1,8 @@
+//go:build linux && cgo && (amd64 || arm64)
+
+package syntra
+
+import "encoding/binary"
 
 const mediaHostRouteCount = 7
 
@@ -22,8 +27,8 @@ type MediaHostConfig struct {
 // Object and Version are application names, not credentials. There are no wildcards.
 type MediaGrant struct {
 	Principal string
-	Object [16]byte
-	Version uint64
+	Object    [16]byte
+	Version   uint64
 	// Read permits Describe and Read, including EOF.
 	Read bool
 	// Upload permits Query, Begin, Put, Finalize and Abort. Rust also checks
@@ -33,14 +38,24 @@ type MediaGrant struct {
 
 // encodeGrants produces the bounded counted records consumed only at native bind.
 func (cfg MediaHostConfig) encodeGrants() ([]byte, error) {
-	if len(cfg.Directory) == 0 || len(cfg.Directory) > 4096 || len(cfg.Grants) == 0 || len(cfg.Grants) > MaxMediaHostGrants { return nil, ErrInvalid }
+	if len(cfg.Directory) == 0 || len(cfg.Directory) > 4096 || len(cfg.Grants) == 0 || len(cfg.Grants) > MaxMediaHostGrants {
+		return nil, ErrInvalid
+	}
 	var data []byte
 	for _, g := range cfg.Grants {
-		if len(g.Principal) == 0 || len(g.Principal) > 256 || g.Version == 0 { return nil, ErrInvalid }
+		if len(g.Principal) == 0 || len(g.Principal) > 256 || g.Version == 0 {
+			return nil, ErrInvalid
+		}
 		var access byte
-		if g.Read { access |= 1 }
-		if g.Upload { access |= 2 }
-		if access == 0 { return nil, ErrInvalid }
+		if g.Read {
+			access |= 1
+		}
+		if g.Upload {
+			access |= 2
+		}
+		if access == 0 {
+			return nil, ErrInvalid
+		}
 		data = binary.BigEndian.AppendUint16(data, uint16(len(g.Principal)))
 		data = append(data, g.Principal...)
 		data = append(data, g.Object[:]...)

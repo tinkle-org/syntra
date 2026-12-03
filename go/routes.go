@@ -1,10 +1,18 @@
+//go:build linux && cgo && (amd64 || arm64)
+
+package syntra
+
+// #include "internal/ffi/syntra_go_callbacks.h"
+import "C"
+
+import "fmt"
 
 // TCPRouteKind identifies the explicitly permitted dial and tunnel protocol.
 type TCPRouteKind uint32
 
 const (
-	TCPDirect TCPRouteKind = C.SYNTRA_GO_TCP_DIRECT
-	TCPSOCKS5 TCPRouteKind = C.SYNTRA_GO_TCP_SOCKS5
+	TCPDirect      TCPRouteKind = C.SYNTRA_GO_TCP_DIRECT
+	TCPSOCKS5      TCPRouteKind = C.SYNTRA_GO_TCP_SOCKS5
 	TCPHTTPConnect TCPRouteKind = C.SYNTRA_GO_TCP_HTTP_CONNECT
 )
 
@@ -16,8 +24,8 @@ const MaxTCPRoutes = 256
 // ASCII DNS name sent to the proxy without local resolution. Direct routes
 // leave TargetHost and TargetPort zero.
 type TCPEndpoint struct {
-	Kind TCPRouteKind
-	Address string
+	Kind       TCPRouteKind
+	Address    string
 	TargetHost string
 	TargetPort uint16
 }
@@ -27,7 +35,7 @@ type TCPEndpoint struct {
 // printable ASCII and no colon in the username. They travel in cleartext on
 // the proxy hop. Never reuse a Syntra secret as a proxy credential.
 type TCPRoute struct {
-	Endpoint TCPEndpoint
+	Endpoint                     TCPEndpoint
 	ProxyUsername, ProxyPassword []byte
 }
 
@@ -37,14 +45,16 @@ func (TCPRoute) Format(w fmt.State, _ rune) { fmt.Fprint(w, "syntra.TCPRoute{red
 // allowlist. Every route must serve the same pinned Syntra identity. A direct
 // path is attempted only if it is explicitly included in both lists.
 type TCPRoutePolicy struct {
-	Routes []TCPRoute
+	Routes    []TCPRoute
 	Allowlist []TCPEndpoint
 }
 
 func (TCPRoutePolicy) Format(w fmt.State, _ rune) { fmt.Fprint(w, "syntra.TCPRoutePolicy{redacted}") }
 
 func (e TCPEndpoint) marshal(p *buffers) (C.syntra_tcp_endpoint_t, error) {
-	if len(e.Address) > 64 || len(e.TargetHost) > 253 { return C.syntra_tcp_endpoint_t{}, ErrInvalid }
+	if len(e.Address) > 64 || len(e.TargetHost) > 253 {
+		return C.syntra_tcp_endpoint_t{}, ErrInvalid
+	}
 	return C.syntra_tcp_endpoint_t{kind: C.uint32_t(e.Kind), address: p.view([]byte(e.Address)), target_host: p.view([]byte(e.TargetHost)), target_port: C.uint16_t(e.TargetPort)}, nil
 }
 
@@ -56,12 +66,16 @@ func (policy TCPRoutePolicy) marshal(p *buffers) (C.syntra_tcp_route_policy_t, e
 	allowed := make([]C.syntra_tcp_endpoint_t, len(policy.Allowlist))
 	for i, e := range policy.Allowlist {
 		v, err := e.marshal(p)
-		if err != nil { return C.syntra_tcp_route_policy_t{}, err }
+		if err != nil {
+			return C.syntra_tcp_route_policy_t{}, err
+		}
 		allowed[i] = v
 	}
 	for i, r := range policy.Routes {
 		e, err := r.Endpoint.marshal(p)
-		if err != nil || len(r.ProxyUsername) > 255 || len(r.ProxyPassword) > 255 { return C.syntra_tcp_route_policy_t{}, ErrInvalid }
+		if err != nil || len(r.ProxyUsername) > 255 || len(r.ProxyPassword) > 255 {
+			return C.syntra_tcp_route_policy_t{}, ErrInvalid
+		}
 		routes[i] = C.syntra_tcp_route_t{endpoint: e, proxy_username: p.view(r.ProxyUsername), proxy_password: p.view(r.ProxyPassword)}
 	}
 	p.pins.Pin(&routes[0])
@@ -77,7 +91,9 @@ func routedConfigOK(address, scope string, credential []byte, minimum int) bool 
 // Leave cfg.Address empty. WaitReady observes peer authentication; both lanes
 // use the route policy, with independent attempts and the same provisioning.
 func OpenTCPRoutes(cfg ClientConfig, policy TCPRoutePolicy) (*Client, error) {
-	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 1) { return nil, ErrInvalid }
+	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 1) {
+		return nil, ErrInvalid
+	}
 	var p buffers
 	defer p.release()
 	return openTCPRoutes(&p, cfg.marshal(&p), policy)
@@ -86,7 +102,9 @@ func OpenTCPRoutes(cfg ClientConfig, policy TCPRoutePolicy) (*Client, error) {
 // OpenBootstrapTCPRoutes is the interactive-only Bootstrap counterpart to
 // OpenTCPRoutes. Leave cfg.Address empty. No Returning or implicit direct fallback.
 func OpenBootstrapTCPRoutes(cfg BootstrapConfig, policy TCPRoutePolicy) (*Client, error) {
-	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 32) { return nil, ErrInvalid }
+	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 32) {
+		return nil, ErrInvalid
+	}
 	var p buffers
 	defer p.release()
 	return openTCPRoutes(&p, cfg.marshal(&p), policy)
@@ -94,9 +112,13 @@ func OpenBootstrapTCPRoutes(cfg BootstrapConfig, policy TCPRoutePolicy) (*Client
 
 func openTCPRoutes(p *buffers, config C.syntra_managed_config_t, policy TCPRoutePolicy) (*Client, error) {
 	routes, err := policy.marshal(p)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	var id C.uint64_t
-	if err := sdkError(C.syntra_sdk_open_tcp_routes(&config, &routes, &id)); err != nil { return nil, err }
+	if err := sdkError(C.syntra_sdk_open_tcp_routes(&config, &routes, &id)); err != nil {
+		return nil, err
+	}
 	return &Client{id: id}, nil
 }
 
@@ -104,7 +126,7 @@ func openTCPRoutes(p *buffers, config C.syntra_managed_config_t, policy TCPRoute
 // The zero value dials cfg.Address directly, without recovery. If Routes is
 // provided, leave cfg.Address empty. Recovery is supported only for Returning.
 type TCPEmptyHelloOptions struct {
-	Routes *TCPRoutePolicy
+	Routes   *TCPRoutePolicy
 	Recovery *RecoveryConfig
 }
 
@@ -112,7 +134,9 @@ type TCPEmptyHelloOptions struct {
 // ClientHello credential on every attempt. cfg.Credential must be empty.
 // The Returning authorization key is still required; there is no fallback.
 func OpenTCPEmptyHello(cfg ClientConfig, options TCPEmptyHelloOptions) (*Client, error) {
-	if !emptyHelloConfigOK(cfg.Address, cfg.Scope, cfg.Credential) { return nil, ErrInvalid }
+	if !emptyHelloConfigOK(cfg.Address, cfg.Scope, cfg.Credential) {
+		return nil, ErrInvalid
+	}
 	var p buffers
 	defer p.release()
 	return openTCPEmptyHello(&p, cfg.marshal(&p), options)
@@ -123,7 +147,9 @@ func OpenTCPEmptyHello(cfg ClientConfig, options TCPEmptyHelloOptions) (*Client,
 // cfg.Credential must be empty and options.Recovery must be nil. Bootstrap does
 // not authenticate an enrolled client; the listener still decides admission.
 func OpenBootstrapTCPEmptyHello(cfg BootstrapConfig, options TCPEmptyHelloOptions) (*Client, error) {
-	if !emptyHelloConfigOK(cfg.Address, cfg.Scope, cfg.Credential) || options.Recovery != nil { return nil, ErrInvalid }
+	if !emptyHelloConfigOK(cfg.Address, cfg.Scope, cfg.Credential) || options.Recovery != nil {
+		return nil, ErrInvalid
+	}
 	var p buffers
 	defer p.release()
 	return openTCPEmptyHello(&p, cfg.marshal(&p), options)
@@ -137,14 +163,18 @@ func openTCPEmptyHello(p *buffers, config C.syntra_managed_config_t, options TCP
 	var routes *C.syntra_tcp_route_policy_t
 	if options.Routes != nil {
 		policy, err := options.Routes.marshal(p)
-		if err != nil { return nil, err }
+		if err != nil {
+			return nil, err
+		}
 		routes = &policy
 	}
 	if options.Recovery != nil {
 		return openRecovery(p, &config, routes, *options.Recovery, true)
 	}
 	var id C.uint64_t
-	if err := sdkError(C.syntra_sdk_open_tcp_empty_hello(&config, routes, &id)); err != nil { return nil, err }
+	if err := sdkError(C.syntra_sdk_open_tcp_empty_hello(&config, routes, &id)); err != nil {
+		return nil, err
+	}
 	return &Client{id: id}, nil
 }
 
@@ -152,11 +182,15 @@ func openTCPEmptyHello(p *buffers, config C.syntra_managed_config_t, options TCP
 // on every interactive generation. Leave cfg.Address empty. Check RecoveryStatus
 // for durable restore and catch-up, independently of WaitReady.
 func OpenTCPRoutesWithRecovery(cfg ClientConfig, policy TCPRoutePolicy, recovery RecoveryConfig) (*Client, error) {
-	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 1) { return nil, ErrInvalid }
+	if !routedConfigOK(cfg.Address, cfg.Scope, cfg.Credential, 1) {
+		return nil, ErrInvalid
+	}
 	var p buffers
 	defer p.release()
 	routes, err := policy.marshal(&p)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	config := cfg.marshal(&p)
 	return openRecovery(&p, &config, &routes, recovery, false)
 }

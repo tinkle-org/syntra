@@ -40,6 +40,12 @@ RELEASE_FILES = {
 }
 ARCHES = ('amd64', 'arm64')
 HEADERS = ('syntra_go.h', 'syntra_managed.h', 'syntra_production.h', 'syntra_recovery.h')
+CALLBACK_HEADER = 'syntra_go_callbacks.h'  # Generated from the Rust ABI, not copied from INCLUDE.
+# The generator copies these reviewed files from rust/bridge/go without rewriting them.
+GO_SOURCES = (
+    'client_controls.go', 'gateway.go', 'provider_gateway.go', 'provider_media.go',
+    'provider_terminal.go', 'recovery_client.go', 'recovery_host.go', 'routes.go', 'wss.go',
+)
 MANIFEST = 'release-provenance.json'
 BUILDER = '.github/workflows/go-sdk.yml'
 ACCEPTANCE = (
@@ -243,7 +249,7 @@ def download(dest, run_id):
 
 
 def package(source, sha, artifacts, repo):
-    """Assemble a private tag. No working tree, hooks, checkout filters or git add -f."""
+    """Validate the reviewed module tree and assemble a private tag without a checkout."""
     oid(sha)
     subprocess.run(['git', 'init', '-q', '--bare', repo], check=True)
     git(repo, 'fetch', '-q', '--no-tags', str(source.resolve()), sha)
@@ -251,10 +257,17 @@ def package(source, sha, artifacts, repo):
     version = go_version(release_version)
     tag = 'go/' + version
     sdk = f'{sha}:go'
-    sources = {'LICENSE', 'NOTICE', 'README.md', 'go.mod', 'syntra_gen.go', *('internal/ffi/' + h for h in HEADERS)}
+    headers = (*HEADERS, CALLBACK_HEADER)
+    sources = {'LICENSE', 'NOTICE', 'README.md', 'go.mod', 'syntra_gen.go', *GO_SOURCES,
+               *('internal/ffi/' + h for h in headers)}
     expected = {'040000 internal', '040000 internal/ffi', *('100644 ' + path for path in sources)}
     entries = set(git(repo, 'ls-tree', '-rtz', '--format=%(objectmode) %(path)', sdk).split('\0')[:-1])
     require(entries == expected, f'unexpected go tree entries: {sorted(entries ^ expected)}')
+    for name in GO_SOURCES:
+        path = 'rust/bridge/go/' + name
+        blob = git(repo, 'rev-parse', f'{sdk}/{name}')
+        require(git(repo, 'ls-tree', sha, '--', path) == f'100644 blob {blob}\t{path}',
+                f'missing or conflicting canonical Go source: {path}')
     git(repo, 'read-tree', sha)
 
     names = {archive(a) for a in ARCHES}
@@ -268,11 +281,12 @@ def package(source, sha, artifacts, repo):
         files[name] = artifact.read_bytes()
         require(files[name].startswith(b'!<arch>\n'), f'not a static archive: {name}')
     hashes = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
-    for name in HEADERS:
-        path = INCLUDE + name
+    for name in headers:
         blob = git(repo, 'rev-parse', f'{sdk}/internal/ffi/{name}')
-        require(git(repo, 'ls-tree', sha, path) == f'100644 blob {blob}\t{path}',
-                f'missing or conflicting canonical header: {path}')
+        if name in HEADERS:
+            path = INCLUDE + name
+            require(git(repo, 'ls-tree', sha, path) == f'100644 blob {blob}\t{path}',
+                    f'missing or conflicting canonical header: {path}')
         header = subprocess.check_output(['git', '-C', repo, 'cat-file', 'blob', blob])
         hashes[name] = hashlib.sha256(header).hexdigest()
         if name == 'syntra_production.h':

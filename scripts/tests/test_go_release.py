@@ -20,6 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import go_release as r
 
 
+# Keep the fixture's distribution contract independent of the packager's allowlist.
+GO_SOURCES = (
+    'client_controls.go', 'gateway.go', 'provider_gateway.go', 'provider_media.go',
+    'provider_terminal.go', 'recovery_client.go', 'recovery_host.go', 'routes.go', 'wss.go',
+)
+CALLBACK_HEADER = 'syntra_go_callbacks.h'
+
+
 def pack_artifact(names, raw):
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w') as z:
@@ -51,10 +59,15 @@ class ReleaseTests(unittest.TestCase):
         self.write('go/LICENSE', 'fixture license\n')
         self.write('go/NOTICE', 'fixture notice\n')
         self.write('go/README.md', 'fixture guide\n')
+        for name in GO_SOURCES:
+            data = f'package syntra\n\n// {name}\n'
+            self.write('rust/bridge/go/' + name, data)
+            self.write('go/' + name, data)
         for header in r.HEADERS:
             data = '#define SYNTRA_ABI_VERSION 17u\n' if header == 'syntra_production.h' else f'/* {header} */\n'
             self.write(r.INCLUDE + header, data)
             self.write(r.FFI + header, data)
+        self.write(r.FFI + CALLBACK_HEADER, '/* generated from Rust ABI */\n')
         for arch in r.ARCHES:
             (self.artifacts / r.archive(arch)).write_bytes(b'!<arch>\n' + arch.encode())
         self.base = self.commit('base')
@@ -317,6 +330,7 @@ class ReleaseTests(unittest.TestCase):
         v, c, hashes = self.package()
         # Even a retry from a different HEAD/worktree uses only the original source and verified inputs.
         self.write('go/syntra_gen.go', 'newer source')
+        self.write('rust/bridge/go/gateway.go', 'newer canonical source')
         later = self.commit('main moved; builder unchanged')
         self.write('go/untracked.key', 'junk')
         self.write(r.FFI + r.archive('amd64'), 'untracked native bytes')
@@ -325,13 +339,15 @@ class ReleaseTests(unittest.TestCase):
         repo = self.work / 'candidate.git'
         self.assertEqual(r.git(repo, 'rev-parse', 'refs/tags/go/' + v), c)
         self.assertEqual(r.git(repo, 'show', '-s', '--format=%P', c), self.sha)
-        expected = {*map(r.archive, r.ARCHES), *r.HEADERS, r.MANIFEST}
-        self.assertEqual(set(hashes), expected)
+        added = {*map(r.archive, r.ARCHES), r.MANIFEST}
+        self.assertEqual(set(hashes), added | set(r.HEADERS) | {CALLBACK_HEADER})
         changes = r.git(repo, 'diff', '--no-renames', '--name-status', self.sha, c).splitlines()
-        self.assertEqual(set(changes), {'A\tgo/internal/ffi/' + f for f in expected - set(r.HEADERS)})
+        self.assertEqual(set(changes), {'A\t' + r.FFI + f for f in added})
         for arch in r.ARCHES:
             name = r.archive(arch)
             self.assertEqual(hashes[name], hashlib.sha256((self.artifacts / name).read_bytes()).hexdigest())
+        callback = (self.source / r.FFI / CALLBACK_HEADER).read_bytes()
+        self.assertEqual(hashes[CALLBACK_HEADER], hashlib.sha256(callback).hexdigest())
         manifest = json.loads(r.git(repo, 'show', f'{c}:{r.FFI}{r.MANIFEST}'))
         self.assertEqual(manifest['source'], f'{r.URL}/commit/{self.sha}')
         self.assertEqual(manifest['workspace_version'], '1.0.0-rc.9')
@@ -345,16 +361,38 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(r.git(self.source, 'rev-parse', 'main'), later)
         self.assertEqual(r.git(self.source, 'tag', '-l'), '')
 
-    def test_header_conflict_and_missing_generated_header(self):
+    def test_header_conflict(self):
         header = r.FFI + r.HEADERS[0]
         self.write(header, 'conflicting header')
         self.sha = self.commit('conflict fixture')
         with self.assertRaisesRegex(ValueError, 'conflicting canonical header'):
             self.package()
-        (self.source / header).unlink()
-        self.sha = self.commit('missing generated header')
-        with self.assertRaisesRegex(ValueError, 'unexpected go tree entries'):
-            self.package('missing-header.git')
+
+    def test_package_requires_ordinary_go_and_headers_in_module(self):
+        release = self.sha
+        for path in ('go/wss.go', r.FFI + CALLBACK_HEADER, r.FFI + 'syntra_go.h'):
+            with self.subTest(path=path):
+                r.git(self.source, 'switch', '-q', '--detach', release)
+                (self.source / path).unlink()
+                self.sha = self.commit('missing module file')
+                with self.assertRaisesRegex(ValueError, 'unexpected go tree entries'):
+                    self.package(f'missing-{Path(path).name}.git')
+
+    def test_shipped_go_source_requires_same_regular_canonical_blob(self):
+        path = self.source / 'rust/bridge/go/provider_gateway.go'
+        release = self.sha
+        for state in ('missing', 'different bytes', 'symlink'):
+            with self.subTest(state=state):
+                r.git(self.source, 'switch', '-q', '--detach', release)
+                data = path.read_bytes()
+                path.unlink()
+                if state == 'different bytes':
+                    path.write_bytes(data + b'\n')
+                elif state == 'symlink':
+                    path.symlink_to('../../../go/provider_gateway.go')
+                self.sha = self.commit('invalid canonical Go source')
+                with self.assertRaisesRegex(ValueError, 'canonical Go source: .*provider_gateway.go'):
+                    self.package(f'{state}.git')
 
     def test_vendored_header_cannot_substitute_for_missing_canonical_go_header(self):
         (self.source / (r.INCLUDE + 'syntra_go.h')).unlink()
@@ -364,10 +402,11 @@ class ReleaseTests(unittest.TestCase):
 
     def test_package_refuses_unexpected_sources_and_preexisting_package_files(self):
         self.write(r.INCLUDE + 'syntra_gateway.h', 'must not ship')  # Even a matching native header is not authorized.
-        for i, path in enumerate(('go/CHANGELOG.md', 'go/gateway_gen.go', r.FFI + 'syntra_gateway.h',
+        self.write('rust/bridge/go/extra.go', 'package syntra\n')
+        for i, path in enumerate(('go/CHANGELOG.md', 'go/extra.go', 'go/gateway_gen.go', r.FFI + 'syntra_gateway.h',
                                   r.FFI + r.archive('arm64'), r.FFI + r.MANIFEST, r.FFI + 'extra.h')):
             with self.subTest(path=path):
-                self.write(path, 'must not ship')
+                self.write(path, 'package syntra\n' if path == 'go/extra.go' else 'must not ship')
                 self.sha = self.commit('conflicting file')
                 with self.assertRaisesRegex(ValueError, 'unexpected go tree entries'):
                     self.package(f'conflict-{i}.git')
@@ -416,10 +455,13 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(['cc', '-x', 'c', '-c', '-', '-o', obj], input=b'int probe(void) {return 42;}', check=True)
         subprocess.run(['ar', 'rcs', lib, obj], check=True)
         # Like the generated facade, import no internal Go package: embed keeps its link inputs in vendor.
-        self.write('go/syntra_gen.go', 'package syntra\n// #cgo LDFLAGS: ${SRCDIR}/internal/ffi/' + lib.name +
-                   '\n// #include "internal/ffi/syntra_go.h"\n// int probe(void);\nimport "C"\nimport "embed"\n'
-                   '//go:embed internal/ffi/*.h internal/ffi/libsyntra_linux_*.a\nvar _ embed.FS\n'
-                   'func Probe() int {return int(C.probe())}\n')
+        self.write('go/syntra_gen.go', 'package syntra\nimport "embed"\n'
+                   '//go:embed internal/ffi/*.h internal/ffi/libsyntra_linux_*.a\nvar _ embed.FS\n')
+        gateway = ('package syntra\n// #cgo LDFLAGS: ${SRCDIR}/internal/ffi/' + lib.name +
+                   '\n// #include "internal/ffi/syntra_go.h"\n// #include "internal/ffi/syntra_go_callbacks.h"\n'
+                   '// int probe(void);\nimport "C"\nfunc Probe() int {return int(C.probe())}\n')
+        self.write('rust/bridge/go/gateway.go', gateway)
+        self.write('go/gateway.go', gateway)
         tests = r.CONSUMER
         probe = (f'package syntra_test\nimport ("testing"; "{r.MODULE}")\n'
                  'func TestPackaged(t *testing.T) {if syntra.Probe() != 42 {t.Fatal("wrong library")}}\n')

@@ -26,11 +26,24 @@ fn main() -> io::Result<()> {
         "module github.com/tinkle-org/syntra/go\n\ngo 1.23\n",
     )?;
     let bridge = root.join("rust/bridge/ffi");
+    let bindings = root.join("rust/bridge/go");
     fs::copy(root.join("LICENSE"), out.join("LICENSE"))?;
-    fs::copy(root.join("rust/bridge/go/NOTICE"), out.join("NOTICE"))?;
-    fs::copy(root.join("rust/bridge/go/README.go.md"), out.join("README.md"))?;
+    fs::copy(bindings.join("NOTICE"), out.join("NOTICE"))?;
+    fs::copy(bindings.join("README.go.md"), out.join("README.md"))?;
+    for name in [
+        "client_controls.go",
+        "gateway.go",
+        "provider_gateway.go",
+        "provider_media.go",
+        "provider_terminal.go",
+        "recovery_client.go",
+        "recovery_host.go",
+        "routes.go",
+        "wss.go",
+    ] {
+        fs::copy(bindings.join(name), out.join(name))?;
+    }
     let headers = out.join("internal/ffi");
-    fs::create_dir_all(&headers)?;
     for name in [
         "syntra_go.h",
         "syntra_managed.h",

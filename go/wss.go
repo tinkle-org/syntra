@@ -1,3 +1,11 @@
+//go:build linux && cgo && (amd64 || arm64)
+
+package syntra
+
+// #include "internal/ffi/syntra_go_callbacks.h"
+import "C"
+
+import "fmt"
 
 const maxTLSDER = 64 * 1024
 
@@ -26,9 +34,13 @@ func (p *buffers) wssCertificates(name string, der [][]byte) ([]C.syntra_view_t,
 		return nil, ErrInvalid
 	}
 	for _, cert := range der {
-		if len(cert) == 0 || len(cert) > maxTLSDER { return nil, ErrInvalid }
+		if len(cert) == 0 || len(cert) > maxTLSDER {
+			return nil, ErrInvalid
+		}
 	}
 	views := make([]C.syntra_view_t, len(der))
-	for i, cert := range der { views[i] = p.view(cert) }
+	for i, cert := range der {
+		views[i] = p.view(cert)
+	}
 	return views, nil
 }

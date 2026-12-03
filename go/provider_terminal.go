@@ -1,3 +1,20 @@
+//go:build linux && cgo && (amd64 || arm64)
+
+package syntra
+
+// #include "internal/ffi/syntra_go_callbacks.h"
+import "C"
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+)
 
 const maxTerminalMethods = 16
 
@@ -7,8 +24,8 @@ const maxTerminalMethods = 16
 // The SDK attempts only one correlated protected write. It does not wait for
 // remote observation; transport loss does not authorize retrying the mutation.
 type TerminalReceiptConfig struct {
-	Methods map[string]TerminalMethod
-	Wrappers map[string]TerminalWrapper
+	Methods   map[string]TerminalMethod
+	Wrappers  map[string]TerminalWrapper
 	Authority TerminalAuthority
 	// ReadTimeout must be a whole number of milliseconds within [100,250].
 	ReadTimeout time.Duration
@@ -27,7 +44,7 @@ type TerminalWrapper struct {
 	// from Methods, or "", nil to select the optional Ordinary handler. An
 	// error or unknown key never falls back. Do not retain the payload slice.
 	Classify func(context.Context, GatewayRequest, []byte) (string, error)
-	Methods map[string]TerminalMethod
+	Methods  map[string]TerminalMethod
 	// Ordinary cannot be used to perform a configured terminal operation.
 	Ordinary Handler
 }
@@ -36,7 +53,7 @@ type TerminalWrapper struct {
 // empty), or 1–8 payloads chosen by the immutable outcome ID from authority.
 // Every candidate must be non-sensitive and fit a 1,024-byte result frame.
 type TerminalMethod struct {
-	Fixed []byte
+	Fixed    []byte
 	Outcomes [][]byte
 	// RequestBudget optionally shortens the entire request from complete frame
 	// receipt, including Permit, classification and terminal work. Zero preserves
@@ -50,16 +67,16 @@ type TerminalMethod struct {
 
 // TerminalBinding is the verified returning channel and authenticated principal.
 type TerminalBinding struct {
-	Channel VerifiedChannel
+	Channel   VerifiedChannel
 	Principal string
 }
 
 // TerminalTransition is the private operation identity issued by Rust. Persist
 // Owner atomically with the transition. Never send or log it.
 type TerminalTransition struct {
-	Owner [32]byte
+	Owner            [32]byte
 	ExpectedRevision uint64
-	Method string
+	Method           string
 	// OuterMethod is nonempty only for a scoped transition. Method then
 	// names the configured inner operation, not a callable wire path.
 	OuterMethod string
@@ -68,18 +85,20 @@ type TerminalTransition struct {
 	OuterPayload []byte
 }
 
-func (TerminalTransition) Format(w fmt.State, _ rune) { fmt.Fprint(w, "syntra.TerminalTransition{redacted}") }
+func (TerminalTransition) Format(w fmt.State, _ rune) {
+	fmt.Fprint(w, "syntra.TerminalTransition{redacted}")
+}
 
 // TerminalEvidenceKind describes a fresh read, not a claim or caller result.
 type TerminalEvidenceKind uint8
 
 const (
-	TerminalUnknown TerminalEvidenceKind = iota // Missing or uncertain authority.
-	TerminalActive // Binding is active at Revision.
-	TerminalOwnedCommitted // Fixed method: exact owned withdrawal and all receipt conditions committed.
-	TerminalOwnedPending // Selected method: exact owned withdrawal but no durable result.
-	TerminalOwnedOutcome // Selected method: exact owned withdrawal and durable OutcomeID.
-	TerminalHardDenied // Expired, revoked, or superseded; old commit records do not override this.
+	TerminalUnknown        TerminalEvidenceKind = iota // Missing or uncertain authority.
+	TerminalActive                                     // Binding is active at Revision.
+	TerminalOwnedCommitted                             // Fixed method: exact owned withdrawal and all receipt conditions committed.
+	TerminalOwnedPending                               // Selected method: exact owned withdrawal but no durable result.
+	TerminalOwnedOutcome                               // Selected method: exact owned withdrawal and durable OutcomeID.
+	TerminalHardDenied                                 // Expired, revoked, or superseded; old commit records do not override this.
 )
 
 // TerminalEvidence must come from fresh authority. Populate Owner and
@@ -87,13 +106,15 @@ const (
 // Active uses only Revision; owned states additionally require a strictly
 // newer revision than ExpectedRevision. OwnedOutcome uses a one-based OutcomeID.
 type TerminalEvidence struct {
-	Kind TerminalEvidenceKind
-	Owner [32]byte
+	Kind                       TerminalEvidenceKind
+	Owner                      [32]byte
 	ExpectedRevision, Revision uint64
-	OutcomeID uint8
+	OutcomeID                  uint8
 }
 
-func (TerminalEvidence) Format(w fmt.State, _ rune) { fmt.Fprint(w, "syntra.TerminalEvidence{redacted}") }
+func (TerminalEvidence) Format(w fmt.State, _ rune) {
+	fmt.Fprint(w, "syntra.TerminalEvidence{redacted}")
+}
 
 // TerminalAuthority owns durability and current policy. Observe and Commit may
 // overlap. Honor the supplied deadlines and return only when callback work has
@@ -112,44 +133,60 @@ type TerminalAuthority struct {
 type revisionFunc = func(context.Context, GatewayRequest, []byte) (uint64, error)
 
 type wrapperDispatch struct {
-	classify func(context.Context, GatewayRequest, []byte) (string, error)
-	ordinary Handler
-	revisions map[string]revisionFunc
+	classify    func(context.Context, GatewayRequest, []byte) (string, error)
+	ordinary    Handler
+	revisions   map[string]revisionFunc
 	checkBudget bool
 }
 
 type terminalDispatch struct {
 	authority TerminalAuthority
 	revisions map[string]revisionFunc
-	wrappers map[string]wrapperDispatch
+	wrappers  map[string]wrapperDispatch
 }
 
 func snapshotTerminal(c *TerminalReceiptConfig, ordinary handlerTable) (d terminalDispatch, names string, specs []byte, readMS C.uint32_t, err error) {
-	if c == nil { return }
-	if len(c.Methods) + len(c.Wrappers) == 0 || len(c.Methods) > maxTerminalMethods || len(c.Wrappers) > maxTerminalMethods || c.Authority.Observe == nil || c.Authority.Commit == nil || c.ReadTimeout < 100*time.Millisecond || c.ReadTimeout > 250*time.Millisecond || c.ReadTimeout%time.Millisecond != 0 {
+	if c == nil {
+		return
+	}
+	if len(c.Methods)+len(c.Wrappers) == 0 || len(c.Methods) > maxTerminalMethods || len(c.Wrappers) > maxTerminalMethods || c.Authority.Observe == nil || c.Authority.Commit == nil || c.ReadTimeout < 100*time.Millisecond || c.ReadTimeout > 250*time.Millisecond || c.ReadTimeout%time.Millisecond != 0 {
 		err = ErrInvalid
 		return
 	}
-	keys := make([]string, 0, len(c.Methods) + len(c.Wrappers))
+	keys := make([]string, 0, len(c.Methods)+len(c.Wrappers))
 	d = terminalDispatch{c.Authority, make(map[string]revisionFunc, len(c.Methods)), make(map[string]wrapperDispatch, len(c.Wrappers))}
-	validPath := func(path string) bool { return len(path) > 0 && len(path) <= maxMethod && !strings.ContainsAny(path, "\r\n") }
+	validPath := func(path string) bool {
+		return len(path) > 0 && len(path) <= maxMethod && !strings.ContainsAny(path, "\r\n")
+	}
 	for path, method := range c.Methods {
-		if !validPath(path) || ordinary[path] != nil || method.ExpectedRevision == nil { err = ErrInvalid; return }
+		if !validPath(path) || ordinary[path] != nil || method.ExpectedRevision == nil {
+			err = ErrInvalid
+			return
+		}
 		keys = append(keys, path)
 		d.revisions[path] = method.ExpectedRevision
 	}
 	countMethods := len(c.Methods)
 	for path, wrapper := range c.Wrappers {
-		if !validPath(path) || ordinary[path] != nil || d.revisions[path] != nil || wrapper.Classify == nil || len(wrapper.Methods) == 0 || len(wrapper.Methods) > maxTerminalMethods - countMethods { err = ErrInvalid; return }
+		if !validPath(path) || ordinary[path] != nil || d.revisions[path] != nil || wrapper.Classify == nil || len(wrapper.Methods) == 0 || len(wrapper.Methods) > maxTerminalMethods-countMethods {
+			err = ErrInvalid
+			return
+		}
 		countMethods += len(wrapper.Methods)
 		w := wrapperDispatch{wrapper.Classify, wrapper.Ordinary, make(map[string]revisionFunc, len(wrapper.Methods)), wrapper.BudgetMethodField != 0}
 		budgeted := false
 		for operation, method := range wrapper.Methods {
-			if !validPath(operation) || method.ExpectedRevision == nil { err = ErrInvalid; return }
+			if !validPath(operation) || method.ExpectedRevision == nil {
+				err = ErrInvalid
+				return
+			}
 			w.revisions[operation] = method.ExpectedRevision
 			budgeted = budgeted || method.RequestBudget != 0
 		}
-		if budgeted != w.checkBudget || wrapper.BudgetMethodField >= 1<<29 { err = ErrInvalid; return }
+		if budgeted != w.checkBudget || wrapper.BudgetMethodField >= 1<<29 {
+			err = ErrInvalid
+			return
+		}
 		d.wrappers[path] = w
 		keys = append(keys, path)
 	}
@@ -157,43 +194,59 @@ func snapshotTerminal(c *TerminalReceiptConfig, ordinary handlerTable) (d termin
 	for _, path := range keys {
 		if wrapper, ok := c.Wrappers[path]; ok {
 			ops := make([]string, 0, len(wrapper.Methods))
-			for op := range wrapper.Methods { ops = append(ops, op) }
+			for op := range wrapper.Methods {
+				ops = append(ops, op)
+			}
 			sort.Strings(ops)
 			for _, op := range ops {
 				specs = append(specs, 0, 0)
 				specs = append(binary.BigEndian.AppendUint16(specs, uint16(len(path))), path...)
 				specs = append(specs, byte(nativeBool(wrapper.Ordinary != nil)))
 				specs, err = appendTerminalMethod(specs, op, wrapper.Methods[op], wrapper.BudgetMethodField)
-				if err != nil { return }
+				if err != nil {
+					return
+				}
 			}
 			continue
 		}
 		specs, err = appendTerminalMethod(specs, path, c.Methods[path], 0)
-		if err != nil { return }
+		if err != nil {
+			return
+		}
 	}
-	return d, strings.Join(keys, "\n"), specs, C.uint32_t(c.ReadTimeout/time.Millisecond), nil
+	return d, strings.Join(keys, "\n"), specs, C.uint32_t(c.ReadTimeout / time.Millisecond), nil
 }
 
 func appendTerminalMethod(specs []byte, path string, method TerminalMethod, methodField uint32) ([]byte, error) {
-		payloads := [][]byte{method.Fixed}
-		var count byte
-		if method.Outcomes != nil {
-			if method.Fixed != nil || len(method.Outcomes) == 0 || len(method.Outcomes) > 8 { return nil, ErrInvalid }
-			payloads, count = method.Outcomes, byte(len(method.Outcomes))
+	payloads := [][]byte{method.Fixed}
+	var count byte
+	if method.Outcomes != nil {
+		if method.Fixed != nil || len(method.Outcomes) == 0 || len(method.Outcomes) > 8 {
+			return nil, ErrInvalid
 		}
-		specs = binary.BigEndian.AppendUint16(specs, uint16(len(path)))
-		budget := method.RequestBudget
-		if budget < 0 || budget > 120*time.Second || budget%time.Millisecond != 0 { return nil, ErrInvalid }
-		if budget != 0 { count |= 0x80 }
-		specs = append(append(specs, path...), count)
-		if budget != 0 {
-			specs = binary.BigEndian.AppendUint32(specs, uint32(budget/time.Millisecond))
-			if methodField != 0 { specs = binary.BigEndian.AppendUint32(specs, methodField) }
+		payloads, count = method.Outcomes, byte(len(method.Outcomes))
+	}
+	specs = binary.BigEndian.AppendUint16(specs, uint16(len(path)))
+	budget := method.RequestBudget
+	if budget < 0 || budget > 120*time.Second || budget%time.Millisecond != 0 {
+		return nil, ErrInvalid
+	}
+	if budget != 0 {
+		count |= 0x80
+	}
+	specs = append(append(specs, path...), count)
+	if budget != 0 {
+		specs = binary.BigEndian.AppendUint32(specs, uint32(budget/time.Millisecond))
+		if methodField != 0 {
+			specs = binary.BigEndian.AppendUint32(specs, methodField)
 		}
-		for _, payload := range payloads {
-			if len(payload) > 1024 { return nil, ErrInvalid }
-			specs = append(binary.BigEndian.AppendUint16(specs, uint16(len(payload))), payload...)
+	}
+	for _, payload := range payloads {
+		if len(payload) > 1024 {
+			return nil, ErrInvalid
 		}
+		specs = append(binary.BigEndian.AppendUint16(specs, uint16(len(payload))), payload...)
+	}
 	return specs, nil
 }
 
@@ -218,7 +271,10 @@ func runTerminalRevision(parent context.Context, permit func(context.Context, Ga
 	defer func() {
 		recover()
 		if revision != 0 && code == 0 {
-			if operation == "" { C.syntra_sdk_provider_retire(id, token, C.uint64_t(revision)); return }
+			if operation == "" {
+				C.syntra_sdk_provider_retire(id, token, C.uint64_t(revision))
+				return
+			}
 			var p buffers
 			defer p.release()
 			C.syntra_sdk_provider_retire_scoped(id, token, C.uint64_t(revision), p.view([]byte(operation)))
@@ -227,52 +283,90 @@ func runTerminalRevision(parent context.Context, permit func(context.Context, Ga
 		}
 	}()
 	ctx, cancel, err := providerContext(parent, id, token)
-	if err != nil { code = RPCCancelled; return }
+	if err != nil {
+		code = RPCCancelled
+		return
+	}
 	defer cancel()
-	if ctx.Err() != nil { code = RPCDeadlineExceeded; return }
+	if ctx.Err() != nil {
+		code = RPCDeadlineExceeded
+		return
+	}
 	if err := permit(ctx, binding, path); err != nil {
 		code = providerPermitCode(err, false)
 		text = publicRPCText(err, code)
 		return
 	}
-	if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK { code = RPCCancelled; return }
+	if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK {
+		code = RPCCancelled
+		return
+	}
 	if wrapper.classify != nil {
 		// Neither the ordinary handler nor commit may inherit changes to the classifier's copy.
 		classified := bytes.Clone(input)
 		defer clear(classified)
 		operation, err = wrapper.classify(ctx, binding, classified)
-		if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK { code = RPCCancelled; return }
-		if err != nil { code, text = handlerRPCStatus(err, RPCInvalidArgument); return }
+		if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK {
+			code = RPCCancelled
+			return
+		}
+		if err != nil {
+			code, text = handlerRPCStatus(err, RPCInvalidArgument)
+			return
+		}
 		if operation == "" {
-			if wrapper.ordinary == nil { code = RPCPermissionDenied; return }
+			if wrapper.ordinary == nil {
+				code = RPCPermissionDenied
+				return
+			}
 			data, err := wrapper.ordinary(ctx, input)
-			if err != nil { code, text = handlerRPCStatus(err, RPCInternal); return }
-			if len(data) > maxReply { code = RPCResourceExhausted; return }
+			if err != nil {
+				code, text = handlerRPCStatus(err, RPCInternal)
+				return
+			}
+			if len(data) > maxReply {
+				code = RPCResourceExhausted
+				return
+			}
 			code, result = 0, data
 			return
 		}
 		expected = wrapper.revisions[operation]
-		if expected == nil { code = RPCPermissionDenied; return }
+		if expected == nil {
+			code = RPCPermissionDenied
+			return
+		}
 		if wrapper.checkBudget {
 			var p buffers
 			rc := C.syntra_sdk_provider_check_scoped_budget(id, token, p.view([]byte(operation)))
 			p.release()
 			if rc != C.SYNTRA_OK {
 				code = RPCPermissionDenied
-				if rc == C.SYNTRA_STALE { code = RPCCancelled }
+				if rc == C.SYNTRA_STALE {
+					code = RPCCancelled
+				}
 				return
 			}
 		}
-		if ctx.Err() != nil { code = RPCCancelled; return }
+		if ctx.Err() != nil {
+			code = RPCCancelled
+			return
+		}
 		if err := permit(ctx, binding, operation); err != nil {
 			code = providerPermitCode(err, false)
 			text = publicRPCText(err, code)
 			return
 		}
-		if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK { code = RPCCancelled; return }
+		if ctx.Err() != nil || C.syntra_sdk_provider_info(id, token, nil) != C.SYNTRA_OK {
+			code = RPCCancelled
+			return
+		}
 	}
 	rev, err := expected(ctx, binding, input)
-	if ctx.Err() != nil { code = RPCDeadlineExceeded; return }
+	if ctx.Err() != nil {
+		code = RPCDeadlineExceeded
+		return
+	}
 	if err != nil || rev == 0 || rev == math.MaxUint64 {
 		code, text = handlerRPCStatus(err, RPCFailedPrecondition)
 		return
@@ -293,31 +387,51 @@ func runTerminalAuthority(parent context.Context, a TerminalAuthority, id, token
 	}()
 	var claim *TerminalTransition
 	if len(input) != 0 {
-		if len(input) < 44 { return }
+		if len(input) < 44 {
+			return
+		}
 		claim = &TerminalTransition{ExpectedRevision: binary.BigEndian.Uint64(input[32:40])}
 		copy(claim.Owner[:], input[:32])
 		rest := input[40:]
 		for _, dst := range []*string{&claim.Method, &claim.OuterMethod} {
-			if len(rest) < 2 { return }
+			if len(rest) < 2 {
+				return
+			}
 			n := int(binary.BigEndian.Uint16(rest))
 			rest = rest[2:]
-			if n > maxMethod || n > len(rest) { return }
+			if n > maxMethod || n > len(rest) {
+				return
+			}
 			*dst, rest = string(rest[:n]), rest[n:]
 		}
-		if claim.Method == "" { return }
-		if stage == "terminal_commit" && claim.OuterMethod != "" { claim.OuterPayload = rest } else if len(rest) != 0 { return }
-	} else if stage != "terminal_observe" { return }
+		if claim.Method == "" {
+			return
+		}
+		if stage == "terminal_commit" && claim.OuterMethod != "" {
+			claim.OuterPayload = rest
+		} else if len(rest) != 0 {
+			return
+		}
+	} else if stage != "terminal_observe" {
+		return
+	}
 	ctx, cancel, err := providerContext(parent, id, token)
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	defer cancel()
-	if ctx.Err() != nil { return }
+	if ctx.Err() != nil {
+		return
+	}
 	if stage == "terminal_commit" {
 		a.Commit(ctx, binding, *claim)
 		code = C.SYNTRA_OK // Only stop acknowledgement; never used as evidence.
 		return
 	}
 	evidence, err := a.Observe(ctx, binding, claim)
-	if err != nil || ctx.Err() != nil { return }
+	if err != nil || ctx.Err() != nil {
+		return
+	}
 	result = make([]byte, 50)
 	result[0], result[1] = byte(evidence.Kind), evidence.OutcomeID
 	binary.BigEndian.PutUint64(result[2:10], evidence.Revision)
