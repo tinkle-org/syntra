@@ -55,7 +55,7 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if", workspace)
                 self.assertNotIn("continue-on-error", workspace)
         contract, = [step for step in self.steps
-                     if step.get("run") == "python3 crates/syntra-net/tests/target_contract.py"]
+                     if step.get("run") == "python3 rust/net/tests/target_contract.py"]
         self.assertNotIn("if", contract)
         self.assertNotIn("continue-on-error", contract)
 
@@ -73,7 +73,7 @@ class CiWorkflowTests(unittest.TestCase):
         template = yaml.safe_load((ROOT / 'buf.gen.yaml').read_text())
         self.assertEqual(template['plugins'], [{
             'remote': 'buf.build/community/neoeinstein-prost:v0.4.0', 'revision': 1,
-            'out': 'crates/syntra-core/src/generated',
+            'out': 'rust/core/src/generated',
         }])
 
     def test_buf_checks_compare_candidate_to_immutable_event_base(self):
@@ -112,21 +112,28 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(bench["on"]), {"push"})
         self.assertEqual(bench["on"]["push"]["branches"], ["main"])
         self.assertEqual(set(bench["on"]["push"]["paths"]), {
-            "crates/**/src/**/*.rs",
-            "crates/**/benches/**/*.rs",
+            "rust/**/src/**/*.rs",
+            "rust/bridge/ffi/src/**/*.rs",
+            "rust/**/benches/**/*.rs",
+            "rust/bridge/ffi/benches/**/*.rs",
             "proto/**/*.proto",
             "buf*.yaml",
-            "crates/syntra-core/tests/bench_allocations.rs",
+            "rust/core/tests/bench_allocations.rs",
             "scripts/benchmark_baseline.py",
-            "crates/**/build.rs",
+            "rust/**/build.rs",
+            "rust/bridge/ffi/build.rs",
             "Cargo.toml",
             "Cargo.lock",
-            "crates/**/Cargo.toml",
-            "crates/**/Cargo.lock",
+            "rust/**/Cargo.toml",
+            "rust/bridge/ffi/Cargo.toml",
+            "rust/**/Cargo.lock",
+            "rust/bridge/ffi/Cargo.lock",
             ".cargo/config",
             ".cargo/config.toml",
             "rust-toolchain.toml",
+            "!rust/*/fuzz/**",
         })
+        self.assertEqual(bench["on"]["push"]["paths"][-1], "!rust/*/fuzz/**")
         job = bench["jobs"]["benches"]
         self.assertEqual(job["runs-on"], "blacksmith-4vcpu-ubuntu-2404-arm")
         no_previous_tip = "0" * 40
@@ -141,7 +148,7 @@ class CiWorkflowTests(unittest.TestCase):
         checks, = [s for s in steps if s.get('id') == 'checks']
         self.assertNotIn('if', checks)
         self.assertNotIn('continue-on-error', checks)
-        self.assertIn('python3 fuzz/check.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"',
+        self.assertIn('python3 scripts/check-fuzz.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"',
                       checks['run'].splitlines())
         upload, = [s for s in steps if 'upload-artifact' in s.get('uses', '')]
         self.assertLess(steps.index(checks), steps.index(upload))
@@ -150,6 +157,18 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(upload['with']['path'].splitlines(), [
             '${{ runner.temp }}/parser-failure/input.bin', '${{ runner.temp }}/parser-failure/replay.txt',
         ])
+
+    def test_both_parser_workspaces_are_audited_and_updated(self):
+        workspaces = ['rust/core/fuzz', 'rust/runtime/fuzz']
+        for workflow, job in ((self.workflow, 'security'), (self.scheduled, 'vuln-extended')):
+            commands = '\n'.join(step.get('run', '') for step in workflow['jobs'][job]['steps'])
+            for workspace in workspaces:
+                self.assertIn(f'cargo audit --deny warnings --file {workspace}/Cargo.lock', commands.splitlines())
+                self.assertIn(f'cargo deny --manifest-path {workspace}/Cargo.toml --locked check advisories licenses sources',
+                              commands.splitlines())
+        dependabot = yaml.safe_load((ROOT / '.github/dependabot.yml').read_text())
+        cargo, = [update for update in dependabot['updates'] if update['package-ecosystem'] == 'cargo']
+        self.assertCountEqual(cargo['directories'], ['/', *('/' + path for path in workspaces)])
 
     def test_codeql_cancels_stale_scans_without_cross_event_cancellation(self):
         codeql = yaml.load((ROOT / ".github/workflows/codeql.yml").read_text(), Loader=yaml.BaseLoader)
@@ -264,11 +283,12 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
             "clippy", "rust", "native-macos", "native-windows", "generated-rust", "manifest-cases",
-            "package", "security", "parser-checks", "actionlint", "dependency-review",
+            "package", "security", "parser-checks", "actionlint", "dependency-review", "go-sdk",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
+        self.assertEqual(self.workflow['jobs']['go-sdk']['uses'], './.github/workflows/go-sdk.yml')
+        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security", "go-sdk"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}

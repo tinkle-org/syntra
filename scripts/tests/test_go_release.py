@@ -1,7 +1,6 @@
 """Offline release regression tests. Every Git write is in a temporary fixture."""
 
 import copy
-from contextlib import chdir
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -19,6 +18,14 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import go_release as r
+
+
+# Keep the fixture's distribution contract independent of the packager's allowlist.
+GO_SOURCES = (
+    'client_controls.go', 'gateway.go', 'provider_gateway.go', 'provider_media.go',
+    'provider_terminal.go', 'recovery_client.go', 'recovery_host.go', 'routes.go', 'wss.go',
+)
+CALLBACK_HEADER = 'syntra_go_callbacks.h'
 
 
 def pack_artifact(names, raw):
@@ -39,36 +46,48 @@ class ReleaseTests(unittest.TestCase):
         self.artifacts = self.work / 'artifacts'
         self.artifacts.mkdir()
         r.git(self.work, 'init', '-q', '-b', 'main', str(self.source))
-        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.6"\n')
-        self.write('go/go.mod', 'module example.org/not-the-sdk\n')
-        self.pre_sdk = self.commit('pre-SDK main; go/go.mod is not the eligibility sentinel')
-        (self.source / 'go/go.mod').unlink()
-        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.7"\n')
+        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.8"\n')
+        self.write(r.RELEASE_WORKFLOW, '# shared release workflow\n')
+        for name, path in r.CRATES.items():
+            registry = 'publish = ["crates-io"]\n' if name == 'syntra-net' else ''
+            self.write(f'{path}/Cargo.toml', f'[package]\nname = "{name}"\nversion.workspace = true\n{registry}')
+            self.write(f'{path}/CHANGELOG.md', '# Changelog\n')
+        self.write('Cargo.lock', '# Workspace lock\n')
         self.write(r.BUILDER, '# fixture builder\n')
-        self.write('gen/go/go.mod', 'module github.com/tinkle-org/syntra/go\n\ngo 1.23\n')
-        self.write('gen/go/syntra_gen.go', 'package syntra\n')
-        self.write('gen/go/LICENSE', 'fixture license\n')
-        self.write('gen/go/NOTICE', 'fixture notice\n')
-        self.write('gen/go/README.md', 'fixture guide\n')
-        for header in (*r.HEADERS, 'syntra.h'):
-            self.write('crates/syntra-ffi/include/' + header, f'/* {header} */\n')
+        self.write('go/go.mod', 'module github.com/tinkle-org/syntra/go\n\ngo 1.23\n')
+        self.write('go/syntra_gen.go', 'package syntra\n')
+        self.write('go/LICENSE', 'fixture license\n')
+        self.write('go/NOTICE', 'fixture notice\n')
+        self.write('go/README.md', 'fixture guide\n')
+        for name in GO_SOURCES:
+            data = f'package syntra\n\n// {name}\n'
+            self.write('rust/bridge/go/' + name, data)
+            self.write('go/' + name, data)
         for header in r.HEADERS:
-            self.write('gen/go/internal/ffi/' + header, f'/* {header} */\n')
+            data = '#define SYNTRA_ABI_VERSION 17u\n' if header == 'syntra_production.h' else f'/* {header} */\n'
+            self.write(r.INCLUDE + header, data)
+            self.write(r.FFI + header, data)
+        self.write(r.FFI + CALLBACK_HEADER, '/* generated from Rust ABI */\n')
         for arch in r.ARCHES:
             (self.artifacts / r.archive(arch)).write_bytes(b'!<arch>\n' + arch.encode())
         self.base = self.commit('base')
-        self.sha = self.commit('chore: release v1.0.0-rc.7 (#52)')
+        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.9"\n')
+        self.write('rust/bridge/ffi/CHANGELOG.md', '# Changelog\n\n## 1.0.0-rc.9\n')
+        self.sha = self.commit('chore: release v1.0.0-rc.9 (#52)')
         r.git(self.source, 'update-ref', 'refs/remotes/origin/main', self.sha)
         self.payload = {'before': self.base, 'after': self.sha, 'forced': False}
         repo = {'full_name': r.REPO, 'fork': False}
-        self.pr = {'number': 52, 'state': 'closed', 'merged_at': 'today', 'merge_commit_sha': self.sha,
+        self.pr = {'number': 52, 'state': 'closed', 'merged_at': '2026-12-02T12:00:00Z', 'merge_commit_sha': self.sha,
                    'user': {'login': 'github-actions[bot]', 'id': 41898282},
                    'base': {'ref': 'main', 'repo': repo.copy()},
                    'head': {'ref': 'release-plz-2026-11-28', 'repo': repo.copy(), 'sha': 'b' * 40}}
         self.merged = {'sha': self.sha, 'committer': {'login': 'web-flow'}, 'commit': {
-            'verification': {'verified': True}, 'message': 'chore: release v1.0.0-rc.7 (#52)'}}
-        self.tip = {'sha': self.pr['head']['sha'], 'author': self.pr['user'].copy(),
-                    'commit': {'verification': {'verified': True}, 'message': 'release bump'}}
+             'verification': {'verified': True}, 'message': 'chore: release v1.0.0-rc.9 (#52)'}}
+        self.tip = {'sha': self.pr['head']['sha'], 'author': self.pr['user'].copy(), 'committer': {'login': 'web-flow'},
+                    'commit': {'verification': {'verified': True}, 'message': 'release bump',
+                               'tree': {'sha': r.git(self.source, 'rev-parse', self.sha + '^{tree}')}}}
+        self.review = {'state': 'APPROVED', 'commit_id': self.pr['head']['sha'],
+                       'submitted_at': '2026-12-02T11:59:59Z', 'user': {'login': 'alice', 'id': 42, 'type': 'User'}}
 
     def write(self, path, data):
         path = self.source / path
@@ -81,18 +100,31 @@ class ReleaseTests(unittest.TestCase):
               '-c', 'commit.gpgsign=false', 'commit', '-qm', message, '--allow-empty')
         return r.git(self.source, 'rev-parse', 'HEAD')
 
-    def identify(self, prs, event='push', original='release bump'):
+    def identify(self, prs, event='push', original='release bump', reviews=None, permission='write'):
         self.tip['commit']['message'] = original
-        with patch.object(r, 'api', side_effect=[prs, self.merged, self.tip]):
+        with patch.object(r, 'api', side_effect=[prs, self.merged, self.tip,
+                          [self.review] if reviews is None else reviews, {'permission': permission}]):
             return r.identify(self.source, event, self.sha, self.payload)
+
+    def release(self, parent, changes):
+        r.git(self.source, 'switch', '-q', '--detach', parent)
+        for path, data in changes.items():
+            self.write(path, data)
+        self.sha = self.commit('chore: release (#52)')
+        self.payload.update(before=parent, after=self.sha)
+        self.merged['sha'] = self.pr['merge_commit_sha'] = self.sha
+        self.tip['commit']['tree']['sha'] = r.git(self.source, 'rev-parse', self.sha + '^{tree}')
+        r.git(self.source, 'update-ref', 'refs/remotes/origin/main', self.sha)
 
     def test_merge_and_retry_require_exact_same_repo_bot_pr(self):
         # A later commit on main is *not* the revision a dispatch is releasing.
         r.git(self.source, 'update-ref', 'refs/remotes/origin/main', self.commit('later main'))
         for event in ('push', 'workflow_dispatch'):
-            self.assertEqual(self.identify([self.pr], event), self.sha)
+            self.assertEqual(self.identify([self.pr], event), self.pr['number'])
         self.assertIsNone(self.identify([]))
-        for path, rejected in [('head.ref', 'feature/release'), ('head.repo.full_name', 'elsewhere/syntra'),
+        for path, rejected in [('head.ref', 'feature/release'),
+                               ('head.ref', 'release-please--branches--main--components--go-sdk-source'),
+                               ('head.repo.full_name', 'elsewhere/syntra'),
                                ('head.repo.fork', True), ('head.repo', None), ('base.ref', 'other'),
                                ('base.repo.full_name', 'other/repo'), ('user.login', 'alice'), ('user.id', 1),
                                ('merge_commit_sha', self.base), ('merged_at', None), ('state', 'open')]:
@@ -112,6 +144,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'signed release bot tip'):
             self.identify([self.pr])
         self.tip['author']['login'] = 'github-actions[bot]'
+        self.tip['committer']['login'] = 'maintainer'
+        with self.assertRaisesRegex(ValueError, 'signed release bot tip'):
+            self.identify([self.pr])
+        self.tip['committer']['login'] = 'web-flow'
         with self.assertRaisesRegex(ValueError, 'signed GitHub squash'):
             self.identify([self.pr], original=self.merged['commit']['message'])
         with self.assertRaisesRegex(ValueError, 'ambiguous'):
@@ -146,27 +182,56 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 r.go_version(bad)
 
-    def test_independent_eligibility_outputs_use_target_history_not_current_files_or_tags(self):
-        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.8"\n')
-        first_bump = self.commit('first post-SDK workspace bump; no existing Go tag')
-        (self.source / 'gen/go/go.mod').unlink()
-        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.9"\n')
-        broken = self.commit('later deletion must not masquerade as a pre-SDK release')
-        event_file = self.work / 'dispatch.json'
-        event_file.write_text('{}')
-        out = self.work / 'outputs'
-        env = dict(GITHUB_ACTIONS='true', GITHUB_REPOSITORY=r.REPO, GITHUB_REF='refs/heads/main',
-                   GITHUB_SHA=broken, GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_EVENT_PATH=str(event_file),
-                   GITHUB_OUTPUT=str(out))
-        # identify()'s origin proof is exercised above. Test its downstream decisions and actual job outputs.
-        for verified, go in ((None, False), (self.pre_sdk, False), (self.base, True),
-                             (self.sha, False), (first_bump, True), (broken, True)):
-            with self.subTest(verified=verified), chdir(self.source), patch.object(r, 'identify', return_value=verified), \
-                    patch.dict(os.environ, {**env, 'RELEASE_COMMIT': verified or self.sha}):
-                out.write_text('')
-                r.main('identify')
-                self.assertEqual(out.read_text().splitlines(), ([] if not verified else [f'sha={verified}'])
-                                 + ([f'go_sha={verified}'] if go else []))
+    def test_retries_cannot_promote_rust_only_history(self):
+        (self.source / r.RELEASE_WORKFLOW).unlink()
+        parent = self.commit('historical parent')
+        self.release(parent, {'Cargo.toml': '[workspace.package]\nversion = "1.0.0-rc.10"\n'})
+        with self.assertRaisesRegex(ValueError, 'predates the shared workflow'):
+            self.identify([self.pr], 'workflow_dispatch')
+
+    def test_requires_current_premerge_human_approval_of_exact_tree(self):
+        for reviews in ([], [{**self.review, 'commit_id': self.base}],
+                        [{**self.review, 'submitted_at': '2026-12-02T13:00:00Z'}],
+                        [{**self.review, 'user': {**self.review['user'], 'type': 'Bot'}}],
+                        [self.review, {**self.review, 'state': 'CHANGES_REQUESTED'}],
+                        [{**self.review, 'state': 'DISMISSED'}]):
+            with self.subTest(reviews=reviews), self.assertRaisesRegex(ValueError, 'approval'):
+                self.identify([self.pr], 'workflow_dispatch', reviews=reviews)
+        with self.assertRaisesRegex(ValueError, 'approval'):
+            self.identify([self.pr], permission='read')
+        self.tip['commit']['tree']['sha'] = '0' * 40
+        with self.assertRaisesRegex(ValueError, 'reviewed tree'):
+            self.identify([self.pr])
+
+    def test_rejects_mixed_changes_version_decrease_and_divergent_crate(self):
+        bump = {'Cargo.toml': '[workspace.package]\nversion = "1.0.0-rc.10"\n'}
+        parent = self.sha
+        for changes, error in [({'Cargo.lock': '# Locks only'}, 'must modify only'),
+                               ({**bump, 'go/syntra_gen.go': 'mixed release'}, 'must modify only'),
+                               ({**bump, 'rust/net/Cargo.toml': '[package]\nname = "syntra-net"\nversion = "1.0.0-rc.9"\n'},
+                                'syntra-net must publish the shared version'),
+                               ({'Cargo.toml': '[workspace.package]\nversion = "1.0.0-rc.7"\n'}, 'did not increase')]:
+            with self.subTest(changes=changes):
+                self.release(parent, changes)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.identify([self.pr], 'workflow_dispatch')
+
+    def test_cached_go_rc8_cannot_pass_admission_or_publish(self):
+        self.write('Cargo.toml', '[workspace.package]\nversion = "1.0.0-rc.7"\n')
+        parent = self.commit('previous Go release')
+        self.release(parent, {'Cargo.toml': '[workspace.package]\nversion = "1.0.0-rc.8"\n'})
+        for event in ('push', 'workflow_dispatch'):
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, 'permanently reserved'):
+                self.identify([self.pr], event)
+
+        version, child, _ = self.package()  # Scratch assembly is still generic.
+        self.assertEqual(version, 'v1.0.0-rc.8')
+        with patch.object(r, 'api') as api, patch.object(r, 'confirm_cargo') as cargo, patch.object(subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'permanently reserved'):
+                r.publish(self.work / 'candidate.git', self.sha, version, child)
+            api.assert_not_called()
+            cargo.assert_not_called()
+            run.assert_not_called()
 
     @unittest.skipUnless(shutil.which('gh'), 'needs GitHub CLI')
     def test_real_gh_include_with_piped_actions_environment(self):
@@ -251,7 +316,7 @@ class ReleaseTests(unittest.TestCase):
         self.write('Cargo.toml', '[workspace.package]\nversion = "0.10.1"\n')
         self.sha = self.commit('old release')
         self.write('Cargo.toml', '[workspace.package]\nversion = "0.11.0"\n')
-        self.write('gen/go/syntra_gen.go', 'newer source must not ship\n')
+        self.write('go/syntra_gen.go', 'newer source must not ship\n')
         self.write(r.BUILDER, '# newer workflow\n')
         self.commit('main has moved on')
         v, c, hashes = self.package()
@@ -264,44 +329,70 @@ class ReleaseTests(unittest.TestCase):
     def test_exact_deterministic_child_with_only_allowlisted_blobs(self):
         v, c, hashes = self.package()
         # Even a retry from a different HEAD/worktree uses only the original source and verified inputs.
-        self.write('gen/go/syntra_gen.go', 'newer source')
+        self.write('go/syntra_gen.go', 'newer source')
+        self.write('rust/bridge/go/gateway.go', 'newer canonical source')
         later = self.commit('main moved; builder unchanged')
         self.write('go/untracked.key', 'junk')
-        self.write('gen/go/internal/ffi/' + r.archive('amd64'), 'untracked native bytes')
+        self.write(r.FFI + r.archive('amd64'), 'untracked native bytes')
         self.write(r.INCLUDE + r.HEADERS[0], 'wrong')
         self.assertEqual(self.package('again.git'), (v, c, hashes))
         repo = self.work / 'candidate.git'
         self.assertEqual(r.git(repo, 'rev-parse', 'refs/tags/go/' + v), c)
         self.assertEqual(r.git(repo, 'show', '-s', '--format=%P', c), self.sha)
-        expected = {*map(r.archive, r.ARCHES), *r.HEADERS, r.MANIFEST}
-        self.assertEqual(set(hashes), expected)
-        self.assertEqual(r.git(repo, 'ls-tree', self.sha, 'go'), '')
-        self.assertEqual(r.git(repo, 'diff-tree', '--name-status', self.sha, c), 'A\tgo')
-        changes = r.git(repo, 'diff', '--name-status', self.sha + ':gen/go', c + ':go').splitlines()
-        self.assertEqual(set(changes), {'A\tinternal/ffi/' + f for f in expected - set(r.HEADERS)})
+        added = {*map(r.archive, r.ARCHES), r.MANIFEST}
+        self.assertEqual(set(hashes), added | set(r.HEADERS) | {CALLBACK_HEADER})
+        changes = r.git(repo, 'diff', '--no-renames', '--name-status', self.sha, c).splitlines()
+        self.assertEqual(set(changes), {'A\t' + r.FFI + f for f in added})
         for arch in r.ARCHES:
             name = r.archive(arch)
             self.assertEqual(hashes[name], hashlib.sha256((self.artifacts / name).read_bytes()).hexdigest())
+        callback = (self.source / r.FFI / CALLBACK_HEADER).read_bytes()
+        self.assertEqual(hashes[CALLBACK_HEADER], hashlib.sha256(callback).hexdigest())
         manifest = json.loads(r.git(repo, 'show', f'{c}:{r.FFI}{r.MANIFEST}'))
         self.assertEqual(manifest['source'], f'{r.URL}/commit/{self.sha}')
+        self.assertEqual(manifest['workspace_version'], '1.0.0-rc.9')
+        self.assertEqual(manifest['abi_version'], 17)
+        self.assertEqual(manifest['tag'], 'go/v1.0.0-rc.9')
         self.assertEqual(manifest['sha256'], {k: v for k, v in hashes.items() if k != r.MANIFEST})
         (self.artifacts / r.archive('arm64')).write_bytes(b'!<arch>\nchanged rebuild')
         _, changed, _ = self.package('changed.git')
         self.assertNotEqual(changed, c)
-        self.assertFalse((self.source / 'go/go.mod').exists())
+        self.assertTrue((self.source / 'go/go.mod').exists())
         self.assertEqual(r.git(self.source, 'rev-parse', 'main'), later)
         self.assertEqual(r.git(self.source, 'tag', '-l'), '')
 
-    def test_header_conflict_and_missing_generated_header(self):
-        header = 'gen/go/internal/ffi/' + r.HEADERS[0]
+    def test_header_conflict(self):
+        header = r.FFI + r.HEADERS[0]
         self.write(header, 'conflicting header')
         self.sha = self.commit('conflict fixture')
         with self.assertRaisesRegex(ValueError, 'conflicting canonical header'):
             self.package()
-        (self.source / header).unlink()
-        self.sha = self.commit('missing generated header')
-        with self.assertRaisesRegex(ValueError, 'unexpected gen/go tree entries'):
-            self.package('missing-header.git')
+
+    def test_package_requires_ordinary_go_and_headers_in_module(self):
+        release = self.sha
+        for path in ('go/wss.go', r.FFI + CALLBACK_HEADER, r.FFI + 'syntra_go.h'):
+            with self.subTest(path=path):
+                r.git(self.source, 'switch', '-q', '--detach', release)
+                (self.source / path).unlink()
+                self.sha = self.commit('missing module file')
+                with self.assertRaisesRegex(ValueError, 'unexpected go tree entries'):
+                    self.package(f'missing-{Path(path).name}.git')
+
+    def test_shipped_go_source_requires_same_regular_canonical_blob(self):
+        path = self.source / 'rust/bridge/go/provider_gateway.go'
+        release = self.sha
+        for state in ('missing', 'different bytes', 'symlink'):
+            with self.subTest(state=state):
+                r.git(self.source, 'switch', '-q', '--detach', release)
+                data = path.read_bytes()
+                path.unlink()
+                if state == 'different bytes':
+                    path.write_bytes(data + b'\n')
+                elif state == 'symlink':
+                    path.symlink_to('../../../go/provider_gateway.go')
+                self.sha = self.commit('invalid canonical Go source')
+                with self.assertRaisesRegex(ValueError, 'canonical Go source: .*provider_gateway.go'):
+                    self.package(f'{state}.git')
 
     def test_vendored_header_cannot_substitute_for_missing_canonical_go_header(self):
         (self.source / (r.INCLUDE + 'syntra_go.h')).unlink()
@@ -309,22 +400,24 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing or conflicting canonical header: .*syntra_go.h'):
             self.package()
 
-    def test_package_refuses_preexisting_go_and_unexpected_generated_files(self):
-        for i, path in enumerate(('go/stray', 'gen/go/extra.go', 'gen/go/internal/ffi/' + r.archive('arm64'),
-                                  'gen/go/internal/ffi/' + r.MANIFEST)):
+    def test_package_refuses_unexpected_sources_and_preexisting_package_files(self):
+        self.write(r.INCLUDE + 'syntra_gateway.h', 'must not ship')  # Even a matching native header is not authorized.
+        self.write('rust/bridge/go/extra.go', 'package syntra\n')
+        for i, path in enumerate(('go/CHANGELOG.md', 'go/extra.go', 'go/gateway_gen.go', r.FFI + 'syntra_gateway.h',
+                                  r.FFI + r.archive('arm64'), r.FFI + r.MANIFEST, r.FFI + 'extra.h')):
             with self.subTest(path=path):
-                self.write(path, 'must not ship')
+                self.write(path, 'package syntra\n' if path == 'go/extra.go' else 'must not ship')
                 self.sha = self.commit('conflicting file')
-                with self.assertRaisesRegex(ValueError, 'already exists|unexpected gen/go tree entries'):
+                with self.assertRaisesRegex(ValueError, 'unexpected go tree entries'):
                     self.package(f'conflict-{i}.git')
                 (self.source / path).unlink()
 
     def test_package_refuses_symlink_in_place_of_generated_file(self):
-        path = self.source / 'gen/go/NOTICE'
+        path = self.source / 'go/NOTICE'
         path.unlink()
         path.symlink_to('LICENSE')
         self.sha = self.commit('symlink in reviewed module')
-        with self.assertRaisesRegex(ValueError, 'unexpected gen/go tree entries.*120000 NOTICE'):
+        with self.assertRaisesRegex(ValueError, 'unexpected go tree entries.*120000 NOTICE'):
             self.package()
 
     def test_package_requires_exact_regular_native_inputs(self):
@@ -344,7 +437,6 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('go'), 'needs Go')
     def test_installer_rejects_module_files_filtered_out_by_go(self):
         # Hand-roll a bad candidate: the packager itself rejects this extra go.mod.
-        shutil.copytree(self.source / 'gen/go', self.source / 'go', dirs_exist_ok=True)
         self.write('go/fixture/go.mod', 'module example.org/nested\n')
         c = self.commit('cmd/go omits nested modules from its zip')
         v = 'v1.0.0-rc.7'
@@ -363,15 +455,24 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(['cc', '-x', 'c', '-c', '-', '-o', obj], input=b'int probe(void) {return 42;}', check=True)
         subprocess.run(['ar', 'rcs', lib, obj], check=True)
         # Like the generated facade, import no internal Go package: embed keeps its link inputs in vendor.
-        self.write('gen/go/syntra_gen.go', 'package syntra\n// #cgo LDFLAGS: ${SRCDIR}/internal/ffi/' + lib.name +
-                   '\n// #include "internal/ffi/syntra_go.h"\n// int probe(void);\nimport "C"\nimport "embed"\n'
-                   '//go:embed internal/ffi/*.h internal/ffi/libsyntra_linux_*.a\nvar _ embed.FS\n'
-                   'func Probe() int {return int(C.probe())}\n')
-        tests = 'crates/syntra-ffi/tests/go-consumer/'
-        self.write(tests + 'syntra_test.go', f'package syntra_test\nimport ("testing"; "{r.MODULE}")\n'
-                   'func TestPackaged(t *testing.T) {if syntra.Probe() != 42 {t.Fatal("wrong library")}}\n')
+        self.write('go/syntra_gen.go', 'package syntra\nimport "embed"\n'
+                   '//go:embed internal/ffi/*.h internal/ffi/libsyntra_linux_*.a\nvar _ embed.FS\n')
+        gateway = ('package syntra\n// #cgo LDFLAGS: ${SRCDIR}/internal/ffi/' + lib.name +
+                   '\n// #include "internal/ffi/syntra_go.h"\n// #include "internal/ffi/syntra_go_callbacks.h"\n'
+                   '// int probe(void);\nimport "C"\nfunc Probe() int {return int(C.probe())}\n')
+        self.write('rust/bridge/go/gateway.go', gateway)
+        self.write('go/gateway.go', gateway)
+        tests = r.CONSUMER
+        probe = (f'package syntra_test\nimport ("testing"; "{r.MODULE}")\n'
+                 'func TestPackaged(t *testing.T) {if syntra.Probe() != 42 {t.Fatal("wrong library")}}\n')
+        self.write(tests + 'syntra_test.go', probe)
         self.write(tests + 'example_test.go', f'package syntra_test\nimport ("fmt"; "{r.MODULE}")\n'
                    'func Example() { fmt.Println(syntra.Probe())\n// Output: 42\n}\n')
+        self.write(tests + 'gateway_test.go', 'package syntra_test\nimport "testing"\nfunc TestGateway(t *testing.T) {}\n')
+        wss = 'package syntra_test\nimport "testing"\nfunc TestWSSProtectedRPCAndJoinedShutdown(t *testing.T) {%s}\n'
+        gated = ''.join(f'func {name}(t *testing.T) {{}}\n' for name in r.ACCEPTANCE
+                        if name != 'TestWSSProtectedRPCAndJoinedShutdown')
+        self.write(tests + 'wss_test.go', (wss % '') + gated)
         self.sha = self.commit('cgo consumer fixture')
         v, c, hashes = self.package()
         consumer = self.work / 'consumer'
@@ -383,6 +484,17 @@ class ReleaseTests(unittest.TestCase):
         for call in log.call_args_list:
             self.assertIn('--- PASS: TestPackaged', call.args[0])
             self.assertIn('--- PASS: Example', call.args[0])
+            self.assertIn('--- PASS: TestGateway', call.args[0])
+            self.assertIn('--- PASS: TestWSSProtectedRPCAndJoinedShutdown', call.args[0])
+
+        self.write(tests + 'syntra_test.go', probe)
+        self.write(tests + 'wss_test.go', (wss % 't.Skip("not exercised")') + gated)
+        self.sha = self.commit('skipped WSS acceptance test')
+        v, c, hashes = self.package('skipped-wss.git')
+        consumer = self.work / 'skipped-wss'
+        consumer.mkdir()
+        with patch('builtins.print'), self.assertRaisesRegex(ValueError, 'did not pass.*WSS'):
+            r.install(self.work / 'skipped-wss.git', consumer, v, c, hashes)
 
     def test_create_readback_conflicts_and_bounded_partial_recovery(self):
         # Fake only the GitHub service; never pass a GitHub URL to git push.
@@ -397,10 +509,10 @@ class ReleaseTests(unittest.TestCase):
         real_run = subprocess.run
 
         def api(path, *, missing_ok):
-            if path == 'releases/tags/go%2F' + v:
+            if path == 'releases/tags/' + v:
                 return release
-            self.assertEqual(path, 'git/ref/tags/' + tag)
-            ref = 'refs/tags/' + tag
+            self.assertIn(path, ['git/ref/tags/' + t for t in (tag, v)])
+            ref = 'refs/tags/' + path.removeprefix('git/ref/tags/')
             sha = r.git(remote, 'for-each-ref', '--format=%(objectname)', ref)
             return {'ref': ref, 'object': {'type': 'commit', 'sha': sha}} if sha else None
 
@@ -408,7 +520,8 @@ class ReleaseTests(unittest.TestCase):
             nonlocal release
             if cmd[0] != 'gh':
                 if 'push' in cmd:
-                    self.assertEqual(cmd[-2:], [str(remote), c + ':refs/tags/' + tag])
+                    self.assertEqual(cmd[-4:], ['--atomic', str(remote), c + ':refs/tags/' + tag,
+                                      self.sha + ':refs/tags/' + v])
                 return real_run(cmd, **kw)
             posts.append(json.loads(kw['input']))
             if not fail_post:
@@ -417,7 +530,7 @@ class ReleaseTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, int(fail_post))
 
         with patch.object(r, 'URL', str(remote)), patch.object(r, 'api', api), patch.object(r.time, 'sleep'), \
-                patch.object(subprocess, 'run', run):
+                patch.object(subprocess, 'run', run), patch.object(r, 'confirm_cargo'):
             def publish():
                 r.publish(repo, self.sha, v, c)
 
@@ -425,12 +538,26 @@ class ReleaseTests(unittest.TestCase):
                 publish()
             self.assertEqual(len(posts), 2)
             self.assertEqual(r.git(remote, 'rev-parse', 'refs/tags/' + tag), c)
+            marker = 'refs/tags/' + v
+            self.assertEqual(r.git(remote, 'rev-parse', marker), self.sha)
+            self.assertEqual(r.publication_state(self.sha, v, c)[1:], ([], False))
             fail_post = False
             publish()
             publish()
             self.assertEqual(len(posts), 3)
             self.assertTrue(posts[-1]['prerelease'])
-            self.assertEqual(posts[-1]['target_commitish'], c)
+            self.assertEqual(posts[-1]['target_commitish'], self.sha)
+            self.assertEqual(posts[-1]['tag_name'], v)
+            self.assertEqual(r.publication_state(self.sha, v, c)[1:], ([], True))
+            (self.artifacts / r.archive('arm64')).write_bytes(b'!<arch>\nchanged rebuild')
+            _, different, _ = self.package('changed.git')
+            with self.assertRaisesRegex(ValueError, 'tag conflict'):
+                r.publish(self.work / 'changed.git', self.sha, v, different)
+            r.git(remote, 'update-ref', marker, c)
+            with self.assertRaisesRegex(ValueError, 'tag conflict: ' + v):
+                publish()
+            self.assertEqual(r.git(remote, 'rev-parse', marker), c)
+            r.git(remote, 'update-ref', marker, self.sha)
             release = {**posts[-1], 'prerelease': False}
             with self.assertRaisesRegex(ValueError, 'Release conflict'):
                 publish()
@@ -440,6 +567,36 @@ class ReleaseTests(unittest.TestCase):
                 publish()
             self.assertEqual(r.git(remote, 'rev-parse', 'refs/tags/' + tag), self.sha)
             self.assertEqual(len(posts), 3)
+
+    def test_cargo_requires_all_exact_tags_and_unyanked_registry_versions(self):
+        version = 'v1.0.0-rc.9'
+        tags = {f'refs/tags/{name}-{version}': self.sha for name in r.CRATES}
+        annotated = f'refs/tags/syntra-net-{version}'
+        tags[annotated + '^{}'] = tags[annotated]
+        tags[annotated] = self.base
+        missing = f'refs/tags/syntra-ffi-{version}'
+
+        def index(url, *, timeout):
+            name = url.removeprefix('https://index.crates.io/sy/nt/')
+            self.assertIn(name, r.CRATES)
+            return io.BytesIO(json.dumps({'name': name, 'vers': version[1:], 'yanked': yanked}).encode())
+
+        yanked = False
+        with patch.object(r, 'git') as git, patch.object(r, 'urlopen', side_effect=index) as registry, \
+                patch.object(r, 'api') as api, patch.object(subprocess, 'run') as run:
+            git.return_value = '\n'.join(f'{sha}\t{ref}' for ref, sha in tags.items())
+            r.confirm_cargo(self.source, self.sha, version)
+            self.assertEqual(registry.call_count, len(r.CRATES))
+            yanked = True
+            with self.assertRaisesRegex(ValueError, 'Cargo registry is missing'):
+                r.publish(self.source, self.sha, version, 'b' * 40)
+            del tags[missing]
+            yanked = False
+            git.return_value = '\n'.join(f'{sha}\t{ref}' for ref, sha in tags.items())
+            with self.assertRaisesRegex(ValueError, 'missing or conflicting Cargo tag'):
+                r.publish(self.source, self.sha, version, 'b' * 40)
+            api.assert_not_called()
+            run.assert_not_called()
 
 
 if __name__ == '__main__':

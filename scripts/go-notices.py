@@ -142,7 +142,7 @@ def notice(license_text):
     if not (lib / 'Cargo.lock').is_file():
         raise SystemExit('Install the pinned toolchain sources: rustup component add rust-src --toolchain 1.100.1')
     sources = []
-    for p in graph(ROOT, 'syntra-ffi', 'syntra-ffi/go-tcp'):
+    for p in graph(ROOT, 'syntra-ffi', 'syntra-ffi/go-wss'):
         sources.extend(crate_sources(p, ''))
     for p in graph(lib, 'std', 'std/backtrace,std/panic-unwind,std/compiler-builtins-c', std=True):
         sources.extend(crate_sources(p, 'Rust std: '))
@@ -166,7 +166,7 @@ def notice(license_text):
             text = pattern.sub(ref, text)
         groups['\n'.join(line.rstrip() for line in text.strip().splitlines())].add(source)
     parts = ['Syntra Go SDK — third-party notices\n\n'
-             'syntra-ffi/go-tcp, locked normal and build dependencies (including proc macros)\n'
+             'syntra-ffi/go-wss, locked normal and build dependencies (including proc macros)\n'
              f'for {" and ".join(TARGETS)}.\n'
              f'Includes the standard library and runtime distributed with {rust}.\n'
              'Sources sharing a notice are listed together; not every component is linked on both targets.\n'
@@ -184,7 +184,7 @@ def main():
     mode.add_argument('--check', action='store_true', help='check without writing (default)')
     args = parser.parse_args()
     data = notice((ROOT / 'LICENSE').read_text(encoding='utf-8')).encode()
-    dest = ROOT / 'crates/syntra-ffi/bindgen/NOTICE'
+    dest = ROOT / 'rust/bridge/go/NOTICE'
     if dest.is_symlink():
         raise SystemExit(f'{dest}: expected a regular file, not a symlink')
     if args.write:

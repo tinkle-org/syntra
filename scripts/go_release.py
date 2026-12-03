@@ -1,32 +1,8 @@
-"""Publish github.com/tinkle-org/syntra/go from a reviewed release-plz squash.
+"""Verify one reviewed release source, then package and publish its Go SDK.
 
-Run by release-plz.yml, never from the requested retry revision. identify emits
-no SHA for an ordinary push; dispatch on main requires the full original SHA.
-sha authorizes Rust publication. go_sha is emitted only for an SDK-era
-workspace version change relative to the squash parent; no prior tag is needed.
-The PR association alone is insufficient (GitHub also reports a merge SHA for
-rebases). Require our signed GitHub squash convention: one parent, (#PR)
-subject different from the signed bot-authored PR tip. Custom squash messages
-or a maintainer's edit to the release branch can fail this check. Trust rests
-on main review/protection and the repo's built-in Actions bot, not a PR label.
-
-download accepts only this run's two named go-sdk.yml artifacts and checks the
-Actions digest BEFORE reading the sole archive member. install and publish
-independently reconstruct the same package commit in a temporary bare repo.
-The child projects the reviewed gen/go tree to go/ and adds only the two
-archives and their manifest there. The source tree stays intact. Provenance
-is content-based (not a run timestamp); different rebuild bytes conflict.
-Both native runners must install the actual tag from local Git into empty Go
-caches. No replace, live proxy, registry, Rust build or Release asset fallback.
-
-publish only creates a lightweight tag and a Release. A partial tag-only
-publication is recoverable; mismatched values are never edited. Protect
-go/v* against deletion/update by other actors with repository rules. This
-does not attest the builder independently of GitHub, test public proxy
-propagation, or support majors >=2 or noncanonical Go versions (+metadata).
-Retry a failed job while its unique run artifacts still exist; otherwise
-dispatch Release-plz on main with release_commit=<original full SHA>. If
-rebuilt archives, builder recipe or tag differ, inspect; do not retag.
+The verifier runs from canonical main, never from the retry input. Both install
+runners and the publisher reconstruct the Go child from digest-checked artifacts.
+The canonical release tag names the source; the Go module tag names the child.
 """
 
 import hashlib
@@ -43,6 +19,7 @@ import time
 import tomllib
 from typing import Any
 from urllib.parse import quote
+from urllib.request import urlopen
 import zipfile
 
 
@@ -51,12 +28,49 @@ BOT_ID = 41898282
 URL = f'https://github.com/{REPO}'
 MODULE = f'github.com/{REPO}/go'
 FFI = 'go/internal/ffi/'
-INCLUDE = 'crates/syntra-ffi/include/'
-CONSUMER = 'crates/syntra-ffi/tests/go-consumer/'
+INCLUDE = 'rust/bridge/ffi/include/'
+CONSUMER = 'rust/bridge/go/tests/'
+RELEASE_WORKFLOW = '.github/workflows/release.yml'
+CRATES = {'syntra-core': 'rust/core', 'syntra-runtime': 'rust/runtime',
+          'syntra-net': 'rust/net', 'syntra-ffi': 'rust/bridge/ffi'}
+RELEASE_FILES = {
+    'Cargo.toml', 'Cargo.lock', 'rust/integration/Cargo.toml',
+    'rust/core/fuzz/Cargo.lock', 'rust/runtime/fuzz/Cargo.lock',
+    *(f'{path}/{name}' for path in CRATES.values() for name in ('Cargo.toml', 'CHANGELOG.md')),
+}
 ARCHES = ('amd64', 'arm64')
 HEADERS = ('syntra_go.h', 'syntra_managed.h', 'syntra_production.h', 'syntra_recovery.h')
+CALLBACK_HEADER = 'syntra_go_callbacks.h'  # Generated from the Rust ABI, not copied from INCLUDE.
+# The generator copies these reviewed files from rust/bridge/go without rewriting them.
+GO_SOURCES = (
+    'client_controls.go', 'gateway.go', 'provider_gateway.go', 'provider_media.go',
+    'provider_terminal.go', 'recovery_client.go', 'recovery_host.go', 'routes.go', 'wss.go',
+)
 MANIFEST = 'release-provenance.json'
 BUILDER = '.github/workflows/go-sdk.yml'
+ACCEPTANCE = (
+    'TestProviderAttemptLimitsValidateAndServeProtectedTCP',
+    'TestProviderAuthorizationGroupSnapshot',
+    'TestProviderLifecycleBeforeReadyAndWithoutRPC',
+    'TestProviderLifecycleJoinsAfterFailedAuthorization',
+    'TestProviderTCPEmptyHello',
+    'TestProviderContextUsesAcceptedPeerAndVerifiedHandshake',
+    'TestProviderGatewayRestartsWithDurableAuthority',
+    'TestProviderMaxRequestBudgetAppliesBeforePermit',
+    'TestProviderMediaTransferAndAuthority',
+    'TestProviderOwnedCloseRetainsOnlyExactLiveReservation',
+    'TestProviderSocketClosedDoesNotJoinWorkOrTargetSibling',
+    'TestProviderSharedBudgetSocketsAcrossBinds',
+    'TestProviderSharedBudgetPerSocketAndRetainedExecution',
+    'TestProviderTerminalRequestBudgetBeforePermit',
+    'TestProviderTerminalRequestBudgetLeavesOrdinaryAndChecksWrappedMatch',
+    'TestProviderTerminalWrapperClassifiesExactPayloadAndScopesOperation',
+    'TestProviderTerminalWrapperExpiredClassifierRetainsLease',
+    'TestServerWaitDoesNotStopOrJoin',
+    'TestTCPRoutesRotateOnConnectionLoss',
+    'TestWSAndWSSDoNotSubstituteForNoiseOrEachOther',
+    'TestWSSProtectedRPCAndJoinedShutdown',
+)
 API = f'repos/{REPO}'
 MIB = 1024 * 1024
 
@@ -95,8 +109,10 @@ def output(key, value):
 
 
 def trusted_pr(pr, sha):
+    branch = pr['head']['ref']
     return (pr['state'] == 'closed' and pr['merged_at'] and pr['merge_commit_sha'] == sha
-            and pr['base']['ref'] == 'main' and pr['head']['ref'].startswith('release-plz-')
+            and pr['base']['ref'] == 'main'
+            and branch.startswith('release-plz-')
             and all((pr[k]['repo'] or {}).get('full_name') == REPO
                     and pr[k]['repo']['fork'] is False for k in ('base', 'head'))
             and is_bot(pr['user']))
@@ -106,6 +122,28 @@ def is_bot(user):
     return user and user['login'] == 'github-actions[bot]' and user['id'] == BOT_ID
 
 
+def approved(pr):
+    """Require a write-capable human's effective approval of the final bot tip before merge."""
+    opinions = {}
+    page = 1
+    while True:
+        reviews = api(f'pulls/{pr["number"]}/reviews?per_page=100&page={page}')
+        for review in reviews:  # REST returns chronological order, including superseded reviews.
+            user = review['user']
+            if (user and user['type'] == 'User' and review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')
+                    and review['submitted_at'] <= pr['merged_at']):
+                opinions[user['id']] = review
+        if len(reviews) < 100:
+            break
+        page += 1
+    for review in opinions.values():
+        if review['state'] == 'APPROVED' and review['commit_id'] == pr['head']['sha']:
+            login = quote(review['user']['login'], safe='')
+            if api(f'collaborators/{login}/permission')['permission'] in ('admin', 'write'):
+                return True
+    return False
+
+
 def identify(repo, event, sha, payload):
     oid(sha)
     require(event in ('push', 'workflow_dispatch'), 'unexpected event')
@@ -113,8 +151,8 @@ def identify(repo, event, sha, payload):
             'target not on main first-parent history')
     prs = api(f'commits/{sha}/pulls?per_page=100')
     if not any(trusted_pr(pr, sha) for pr in prs):
-        require(event == 'push', 'retry is not a merged release-plz PR')
-        print('Not a release-plz merge; skipping publication.')
+        require(event == 'push', 'retry is not a merged Syntra release PR')
+        print('Not a Syntra release merge; skipping publication.')
         return None
     require(len(prs) == 1, 'ambiguous PR association')
     pr, = prs
@@ -126,31 +164,49 @@ def identify(repo, event, sha, payload):
     merged = api(f'commits/{sha}')
     head = oid(pr['head']['sha'])
     original = api(f'commits/{head}')
-    require(original['sha'] == head and is_bot(original['author'])
+    require(original['sha'] == head and is_bot(original['author']) and original['committer']['login'] == 'web-flow'
             and original['commit']['verification']['verified'] is True, 'not a signed release bot tip')
     subject = merged['commit']['message'].splitlines()[0]
     require(merged['sha'] == sha and merged['commit']['verification']['verified'] is True
             and merged['committer']['login'] == 'web-flow'
             and subject.endswith(f' (#{pr["number"]})')
             and subject != original['commit']['message'].splitlines()[0], 'not the signed GitHub squash')
-    return sha
+    require(original['commit']['tree']['sha'] == git(repo, 'rev-parse', sha + '^{tree}'),
+            'squash differs from reviewed tree; keep release PR up to date')
+    parent, = parents
+    require(git(repo, 'ls-tree', parent, RELEASE_WORKFLOW).startswith('100644 blob '),
+            'release predates the shared workflow')
+    changes = git(repo, 'diff-tree', '-r', '--no-renames', '-z', '--name-status', parent, sha).split('\0')
+    files = changes[1:-1:2]
+    require('Cargo.toml' in files and set(files) <= RELEASE_FILES and all(s == 'M' for s in changes[:-1:2])
+            and git(repo, 'ls-tree', '-r', '--format=%(objectmode)', sha, '--', *files).splitlines()
+            == ['100644'] * len(files), 'release PR must modify only regular version, lock and changelog files')
+    version = go_version(workspace_version(repo, sha))
+    require_publishable_go_version(version)
+    require(version_order(version) > version_order(go_version(workspace_version(repo, parent))),
+            'shared version did not increase')
+    for name, path in CRATES.items():
+        package = tomllib.loads(git(repo, 'show', f'{sha}:{path}/Cargo.toml'))['package']
+        require(package['name'] == name and package['version'] == {'workspace': True}
+                and package.get('publish', True) in (True, ['crates-io']), f'{name} must publish the shared version')
+    require(approved(pr), 'missing pre-merge approval of the final bot tip by a repository writer')
+    return pr['number']
 
 
 def workspace_version(repo, revision):
     return tomllib.loads(git(repo, 'show', f'{revision}:Cargo.toml'))['workspace']['package']['version']
 
 
-def go_eligible(repo, sha):
-    # The first addition on main is the SDK boundary, not file presence at
-    # HEAD or at the retry target. A later deletion must not mask a bad build.
-    if not git(repo, 'log', '-1', '--format=%H', '--first-parent', '--no-renames', '--diff-filter=A',
-               sha, '--', 'gen/go/go.mod'):
-        print('Release predates the Go SDK; Rust only.')
-        return False
-    if workspace_version(repo, sha) == workspace_version(repo, sha + '^'):
-        print('Workspace version unchanged in this release PR; Rust only.')
-        return False
-    return True
+def version_order(version):
+    """SemVer precedence on a validated canonical Go version (no build metadata)."""
+    core, _, pre = version[1:].partition('-')
+    return (tuple(map(int, core.split('.'))), not pre,
+            tuple((0, int(x)) if x.isdigit() else (1, x) for x in pre.split('.')))
+
+
+def require_publishable_go_version(version):
+    """Reject the version cached by the public Go proxy even if GitHub has no tag."""
+    require(version != 'v1.0.0-rc.8', 'Go v1.0.0-rc.8 is permanently reserved by the public Go proxy')
 
 
 def go_version(version):
@@ -193,20 +249,26 @@ def download(dest, run_id):
 
 
 def package(source, sha, artifacts, repo):
-    """Assemble a private tag. No working tree, hooks, checkout filters or git add -f."""
+    """Validate the reviewed module tree and assemble a private tag without a checkout."""
     oid(sha)
     subprocess.run(['git', 'init', '-q', '--bare', repo], check=True)
     git(repo, 'fetch', '-q', '--no-tags', str(source.resolve()), sha)
-    version = go_version(workspace_version(repo, sha))
+    release_version = workspace_version(repo, sha)
+    version = go_version(release_version)
     tag = 'go/' + version
-    sdk = f'{sha}:gen/go'
-    require(not git(repo, 'ls-tree', sha, 'go'), 'go/ already exists at release source')
-    sources = {'LICENSE', 'NOTICE', 'README.md', 'go.mod', 'syntra_gen.go', *('internal/ffi/' + h for h in HEADERS)}
+    sdk = f'{sha}:go'
+    headers = (*HEADERS, CALLBACK_HEADER)
+    sources = {'LICENSE', 'NOTICE', 'README.md', 'go.mod', 'syntra_gen.go', *GO_SOURCES,
+               *('internal/ffi/' + h for h in headers)}
     expected = {'040000 internal', '040000 internal/ffi', *('100644 ' + path for path in sources)}
     entries = set(git(repo, 'ls-tree', '-rtz', '--format=%(objectmode) %(path)', sdk).split('\0')[:-1])
-    require(entries == expected, f'unexpected gen/go tree entries: {sorted(entries ^ expected)}')
+    require(entries == expected, f'unexpected go tree entries: {sorted(entries ^ expected)}')
+    for name in GO_SOURCES:
+        path = 'rust/bridge/go/' + name
+        blob = git(repo, 'rev-parse', f'{sdk}/{name}')
+        require(git(repo, 'ls-tree', sha, '--', path) == f'100644 blob {blob}\t{path}',
+                f'missing or conflicting canonical Go source: {path}')
     git(repo, 'read-tree', sha)
-    git(repo, 'read-tree', '-i', '--prefix=go/', sdk)
 
     names = {archive(a) for a in ARCHES}
     require(not artifacts.is_symlink() and {p.name for p in artifacts.iterdir()} == names,
@@ -219,17 +281,23 @@ def package(source, sha, artifacts, repo):
         files[name] = artifact.read_bytes()
         require(files[name].startswith(b'!<arch>\n'), f'not a static archive: {name}')
     hashes = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
-    for name in HEADERS:
-        path = INCLUDE + name
+    for name in headers:
         blob = git(repo, 'rev-parse', f'{sdk}/internal/ffi/{name}')
-        require(git(repo, 'ls-tree', sha, path) == f'100644 blob {blob}\t{path}',
-                f'missing or conflicting canonical header: {path}')
+        if name in HEADERS:
+            path = INCLUDE + name
+            require(git(repo, 'ls-tree', sha, path) == f'100644 blob {blob}\t{path}',
+                    f'missing or conflicting canonical header: {path}')
         header = subprocess.check_output(['git', '-C', repo, 'cat-file', 'blob', blob])
         hashes[name] = hashlib.sha256(header).hexdigest()
+        if name == 'syntra_production.h':
+            definitions = re.findall(rb'^#define SYNTRA_ABI_VERSION ([0-9]+)u$', header, re.M)
+            require(len(definitions) == 1, 'missing or ambiguous SYNTRA_ABI_VERSION')
+            abi_version = int(definitions[0])
 
     # Local reusable workflows come from the caller's revision (HEAD), which
     # on manual dispatch need not equal the revision the native jobs built.
     provenance = {'source': f'{URL}/commit/{sha}', 'tag': tag,
+                  'workspace_version': release_version, 'abi_version': abi_version,
                   'builder': {'path': BUILDER, 'git_blob': oid(git(source, 'rev-parse', 'HEAD:' + BUILDER))},
                   'artifacts': {archive(a): f'go-native-{a}' for a in ARCHES}, 'sha256': hashes}
     files[MANIFEST] = (json.dumps(provenance, sort_keys=True, indent=2) + '\n').encode()
@@ -238,9 +306,8 @@ def package(source, sha, artifacts, repo):
         blob = git(repo, 'hash-object', '-w', '--stdin', input=data)
         git(repo, 'update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
     tree = git(repo, 'write-tree')
-    require(git(repo, 'diff-tree', '--no-renames', '--name-status', sha, tree) == 'A\tgo', 'unexpected source diff')
-    changes = git(repo, 'diff-tree', '--no-renames', '-r', '--name-status', sdk, tree + ':go').splitlines()
-    require(set(changes) == {'A\tinternal/ffi/' + n for n in files}, 'unexpected projection diff')
+    changes = git(repo, 'diff-tree', '--no-renames', '-r', '--name-status', sha, tree).splitlines()
+    require(set(changes) == {'A\t' + FFI + n for n in files}, 'unexpected package diff')
     stamp = git(repo, 'show', '-s', '--format=%ct', sha) + ' +0000'
     env = os.environ.copy()
     for role in ('AUTHOR', 'COMMITTER'):
@@ -289,39 +356,82 @@ def install(repo, work, version, commit, hashes):
         require(hashlib.sha256((downloaded / 'internal/ffi' / name).read_bytes()).hexdigest() == expected,
                 f'module download lost or changed {name}')
     # Use the release source's public acceptance cases, not a later checkout or its local replace.
-    for name in ('syntra_test.go', 'example_test.go'):
+    consumer_tree = commit + ':' + CONSUMER.rstrip('/')
+    tests = {n for n in git(repo, 'ls-tree', '-z', '--name-only', consumer_tree).split('\0') if n.endswith('_test.go')}
+    require({'syntra_test.go', 'example_test.go'} <= tests, 'missing public acceptance tests')
+    for name in sorted(tests):
+        require(re.fullmatch(r'[A-Za-z0-9_]+_test\.go', name) and
+                git(repo, 'ls-tree', consumer_tree, name).startswith('100644 blob '), 'invalid consumer test file')
         (work / name).write_bytes(subprocess.check_output(['git', '-C', repo, 'show', f'{commit}:{CONSUMER}{name}']))
-    print(go('test', '-mod=readonly', '-count=1', '-v', '.'))
+    def acceptance(mode):
+        result = go('test', f'-mod={mode}', '-count=1', '-v', '.')
+        print(result, file=sys.stderr)
+        passed = set(re.findall(r'^--- PASS: (Test\w+) \(', result, re.M))
+        missing = sorted(set(ACCEPTANCE) - passed)
+        require(not missing, f'acceptance did not pass in -mod={mode}: {missing}')
+
+    acceptance('readonly')
     go('mod', 'vendor')
     for path in ('LICENSE', 'NOTICE', *('internal/ffi/' + archive(a) for a in ARCHES)):
         require((work / 'vendor' / MODULE / path).read_bytes() == (downloaded / path).read_bytes(),
                 f'vendor lost or changed {path}')
     env.update(GONOPROXY='none', GOMODCACHE=str(work / 'empty-modules'), GOCACHE=str(work / 'vendor-cache'))
-    print(go('test', '-mod=vendor', '-count=1', '-v', '.'))
+    acceptance('vendor')
+
+
+def confirm_cargo(repo, sha, version):
+    """A successful release-plz invocation can be a no-op; verify its outputs."""
+    tags = {name: f'refs/tags/{name}-{version}' for name in CRATES}
+    refs = dict(line.split('\t', 1)[::-1] for line in git(
+        repo, 'ls-remote', URL, *(ref + suffix for ref in tags.values() for suffix in ('', '^{}'))).splitlines())
+    for name, ref in tags.items():
+        require(ref in refs and refs.get(ref + '^{}', refs[ref]) == sha, f'missing or conflicting Cargo tag: {ref}')
+        # crates.io's public sparse index; the tag is not proof of registry availability.
+        with urlopen(f'https://index.crates.io/sy/nt/{name}', timeout=15) as index:
+            matches = [row for line in index if (row := json.loads(line))['vers'] == version[1:]]
+        require(len(matches) == 1 and matches[0]['name'] == name and matches[0]['yanked'] is False,
+                f'Cargo registry is missing a usable {name} {version}')
+
+
+def publication_state(sha, version, commit):
+    """Check the existing GitHub state without writing, including partial retries."""
+    tag = 'go/' + version
+    notes = ', '.join(f'[{name}]({URL}/blob/{sha}/{path}/CHANGELOG.md)' for name, path in CRATES.items())
+    wanted = {'tag_name': version, 'name': f'Syntra {version}', 'draft': False, 'prerelease': '-' in version,
+              'body': f'Source: {URL}/commit/{sha}\n\nRust changelogs: {notes}.\n\n'
+                      f'Go module: `{MODULE}@{version}` ([{tag}]({URL}/tree/{commit}/go)). '
+                      f'Checksums: `{FFI}{MANIFEST}`.'}
+    release = api(f'releases/tags/{version}', missing_ok=True)
+    missing = []
+    for name, target in ((tag, commit), (version, sha)):
+        ref = 'refs/tags/' + name
+        remote = api(f'git/ref/tags/{name}', missing_ok=True)
+        if remote is None:
+            missing.append(f'{target}:{ref}')
+        else:
+            require(remote['ref'] == ref and remote['object']['type'] == 'commit'
+                    and remote['object']['sha'] == target, f'immutable tag conflict: {name}')
+    if release is not None:
+        require(not missing and all(release[k] == v for k, v in wanted.items()), 'GitHub Release conflict')
+    return wanted, missing, release is not None
 
 
 def publish(repo, sha, version, commit):
+    require_publishable_go_version(version)
+    confirm_cargo(repo, sha, version)
     tag = 'go/' + version
-    ref = 'refs/tags/' + tag
-    wanted = {'tag_name': tag, 'name': tag, 'draft': False,
-              'prerelease': '-' in version, 'body': f'Packaged from {URL}/commit/{sha}. Checksums: `{FFI}{MANIFEST}`.'}
     for attempt in range(4):  # Three create attempts, always read back; never PATCH or force-push.
-        release = api(f'releases/tags/{quote(tag, safe="")}', missing_ok=True)
-        remote = api(f'git/ref/tags/{tag}', missing_ok=True)
-        if remote is not None:
-            require(remote['ref'] == ref and remote['object']['type'] == 'commit'
-                    and remote['object']['sha'] == commit, 'immutable tag conflict')
-        if release is not None:
-            require(remote is not None and all(release[k] == v for k, v in wanted.items()), 'GitHub Release conflict')
-            print(f'Confirmed {tag} -> {commit} (parent {sha})')
+        wanted, missing, complete = publication_state(sha, version, commit)
+        if complete:
+            print(f'Confirmed {version} -> {sha} and {tag} -> {commit}')
             return
         require(attempt < 3, 'publication incomplete; inspect remote state before manual retry')
-        if remote is None:
+        if missing:
             subprocess.run(['git', '-C', repo, '-c', 'credential.helper=', '-c',
-                            'credential.helper=!gh auth git-credential', 'push', URL, f'{commit}:{ref}'], check=False)
+                            'credential.helper=!gh auth git-credential', 'push', '--atomic', URL, *missing], check=False)
         else:
             subprocess.run(['gh', 'api', '--silent', '-X', 'POST', f'repos/{REPO}/releases', '--input', '-'],
-                           input=json.dumps({**wanted, 'target_commitish': commit, 'make_latest': 'false'}).encode(), check=False)
+                           input=json.dumps({**wanted, 'target_commitish': sha, 'make_latest': 'false'}).encode(), check=False)
         time.sleep(2 ** attempt)
 
 
@@ -333,18 +443,21 @@ def main(command):
     require(git(root, 'rev-parse', 'HEAD') == oid(env['GITHUB_SHA']), 'unexpected workflow checkout')
     if command == 'identify':
         event = env['GITHUB_EVENT_NAME']
-        sha = identify(root, event, env['GITHUB_SHA'] if event == 'push' else env['RELEASE_COMMIT'],
-                       json.loads(Path(env['GITHUB_EVENT_PATH']).read_text()))
-        if sha:
+        sha = env['GITHUB_SHA'] if event == 'push' else env['RELEASE_COMMIT']
+        pr = identify(root, event, sha, json.loads(Path(env['GITHUB_EVENT_PATH']).read_text()))
+        if pr is not None:
             output('sha', sha)
-            if go_eligible(root, sha):
-                output('go_sha', sha)
         return
     artifacts = Path(env['RUNNER_TEMP']) / 'go-native-release'
     if command == 'download':
         download(artifacts, env['GITHUB_RUN_ID'])
         return
     sha = oid(env['RELEASE_COMMIT'])
+    if command == 'preflight':
+        version = go_version(workspace_version(root, sha))
+        require_publishable_go_version(version)
+        publication_state(sha, version, oid(env['VERIFIED_PACKAGE']))
+        return
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         repo = work / 'candidate.git'
@@ -354,7 +467,7 @@ def main(command):
             require(arch in ARCHES and subprocess.check_output(['go', 'env', 'GOOS', 'GOARCH'], text=True)
                     .splitlines() == ['linux', arch], 'not the native install runner')
             install(repo, work, version, commit, hashes)
-            output(arch, commit)
+            print(commit)  # Only stdout from the offline install container. The host owns GITHUB_OUTPUT.
         elif command == 'publish':
             require(commit == env['VERIFIED_AMD64'] == env['VERIFIED_ARM64'], 'not the two tested package commits')
             publish(repo, sha, version, commit)

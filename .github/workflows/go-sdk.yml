@@ -1,9 +1,12 @@
 name: Go SDK
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      capacity:
+        description: Run the optional full-size two-listener capacity fixtures on Linux arm64
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ref:
@@ -57,35 +60,60 @@ jobs:
         run: |
           docker run --rm -e RUSTUP_TOOLCHAIN -v "$PWD:/src:ro" -w /src "$RUST_IMAGE" \
             bash -ec 'rustup component add rust-src && python3 scripts/go-notices.py --check'
-      - name: Package the production TCP ABI on Bookworm
+      - name: Package the protected TCP and WSS SDK on Bookworm
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo \
-            -v "$PWD:/src:ro" -v "$PWD/gen/go/internal/ffi:/src/gen/go/internal/ffi" -w /src \
+            -v "$PWD:/src:ro" -v "$PWD/go/internal/ffi:/src/go/internal/ffi" -w /src \
             "$RUST_IMAGE" bash scripts/package-go-linux.sh
       - name: Race, cgocheck2 and offline external module and vendor builds
         run: |
           docker run --rm --network none -v "$PWD:/src:ro" -w /src \
             "$GO_IMAGE" bash scripts/test-go-consumer.sh
-      - name: Go SDK and native Rust peers over protected returning TCP
+      - name: Opt-in two-listener gateway capacity
+        if: github.event_name == 'workflow_dispatch' && inputs.capacity && matrix.arch == 'arm64'
+        run: |
+          docker run --rm --network none --ulimit nofile=65536:65536 \
+            -v "$PWD:/src:ro" -w /src/rust/bridge/go/tests \
+            -e GOWORK=off -e GOPROXY=off -e GOTOOLCHAIN=local -e CGO_ENABLED=1 \
+            -e SYNTRA_PROVIDER_CAPACITY=1 "$GO_IMAGE" bash -ec '
+              set -o pipefail
+              go test -mod=readonly -c -o /tmp/provider-capacity provider_capacity_test.go
+              for test in TestProviderProductionTCPSocketPool TestProviderProductionSocketCapacity TestProviderProductionExecutionCapacity; do
+                /tmp/provider-capacity -test.run "^${test}$" -test.count=1 -test.v -test.timeout=4m | tee /tmp/capacity.log
+                grep -F -- "--- PASS: ${test} (" /tmp/capacity.log
+              done
+            '
+      - name: Go SDK and native Rust peers over TCP, WS and WSS
         run: |
           set -o pipefail
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          docker run --rm --network none -v "$PWD:/src:ro" -w /src/crates/syntra-ffi/tests/go-consumer \
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src/rust/bridge/go/tests \
             -e GOWORK=off -e GOPROXY=off -e GOTOOLCHAIN=local -v "$work:/out" \
-            "$GO_IMAGE" go build -buildvcs=false -mod=readonly -o /out/go-peer ./interop
+            "$GO_IMAGE" bash -ec 'go build -buildvcs=false -mod=readonly -o /out/go-peer ./interop && go build -buildvcs=false -mod=readonly -o /out/twopeer ./twopeer'
           docker run --rm -v "$PWD:/src:ro" -w /src -v "$work:/out:ro" \
-            -e SYNTRA_GO_INTEROP=/out/go-peer -e RUSTUP_TOOLCHAIN -e CARGO_TARGET_DIR=/tmp/target \
+            -e SYNTRA_GO_INTEROP=/out/go-peer -e SYNTRA_TWOPEER=/out/twopeer -e RUSTUP_TOOLCHAIN -e CARGO_TARGET_DIR=/tmp/target \
             "$RUST_IMAGE" bash -ec '
-              cargo test --locked -p syntra-ffi --no-default-features --features go-tcp --lib
+              cargo test --locked -p syntra-ffi --no-default-features --features go-wss --lib
               cargo test --locked -p syntra-ffi --no-default-features --features go-tcp --test go_interop -- --ignored --format pretty
+              cargo test --locked -p syntra-ffi --no-default-features --features go-tcp --test gateway_interop -- --ignored --format pretty
+              cargo test --locked -p syntra-net --no-default-features --features tls-rustls --test go_websocket_interop -- --ignored --format pretty
             ' | tee "$work/interop.log"
           grep -Fx 'test go_client_to_rust_listener ... ok' "$work/interop.log"
+          grep -Fx 'test media::go_media_resumes_and_exports ... ok' "$work/interop.log"
+          grep -Fx 'test go_recovery_restarts_and_joins ... ok' "$work/interop.log"
+          grep -Fx 'test recovery_host::rust_recovery_client_to_go_provider ... ok' "$work/interop.log"
           grep -Fx 'test rust_client_to_go_server ... ok' "$work/interop.log"
+          grep -Fx 'test public_status::rust_client_observes_go_provider_public_status ... ok' "$work/interop.log"
+          grep -Fx 'test mixed_go_gateway_rust_peer ... ok' "$work/interop.log"
+          for test in go_client_to_native_rust_ws native_rust_client_to_go_ws \
+                      go_client_to_native_rust_wss native_rust_client_to_go_wss; do
+            grep -Fx "test $test ... ok" "$work/interop.log"
+          done
       - name: Upload tested archive
         if: inputs.artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: go-native-${{ matrix.arch }}
-          path: gen/go/internal/ffi/libsyntra_linux_${{ matrix.arch }}.a
+          path: go/internal/ffi/libsyntra_linux_${{ matrix.arch }}.a
           if-no-files-found: error

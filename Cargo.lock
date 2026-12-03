@@ -1791,10 +1791,12 @@ name = "syntra-ffi"
 version = "1.0.0-rc.8"
 dependencies = [
  "getrandom 0.3.4",
+ "rustls",
  "syntra-core",
  "syntra-net",
  "syntra-runtime",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

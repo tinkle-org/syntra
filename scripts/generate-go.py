@@ -1,4 +1,4 @@
-"""Rebuild or verify the entire Go source distribution, independently of gen/go/."""
+"""Rebuild or verify the entire Go source distribution, independently of go/."""
 
 import argparse
 from pathlib import Path
@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT / 'gen/go'
-MAIN = ROOT / 'crates/syntra-ffi/bindgen/main.rs'
+SDK = ROOT / 'go'
+MAIN = ROOT / 'rust/bridge/go/main.rs'
 # Built separately from the generated sources; the release tag also records provenance.
 ARTIFACTS = {f'internal/ffi/libsyntra_linux_{arch}.a' for arch in ('amd64', 'arm64')}
 ARTIFACTS.add('internal/ffi/release-provenance.json')
@@ -45,7 +45,7 @@ def sync(source, dest, write):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     modes = cli.add_mutually_exclusive_group(required=True)
-    modes.add_argument('--write', action='store_true', help='regenerate gen/go/ (preserves native archives)')
+    modes.add_argument('--write', action='store_true', help='regenerate go/ (preserves native archives)')
     modes.add_argument('--check', action='store_true', help='fail for missing, stale, or extra files')
     modes.add_argument('--out', type=Path, help='generate into a new or empty directory')
     args = cli.parse_args()

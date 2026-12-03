@@ -1,6 +1,7 @@
 """Exercise the parser runner's input and retention policy without building Rust."""
 
 from contextlib import redirect_stdout
+from importlib import import_module
 import io
 import os
 from pathlib import Path
@@ -14,27 +15,30 @@ from unittest.mock import Mock, call, patch
 if os.name != "posix":
     raise unittest.SkipTest("the parser runner uses POSIX resource limits")
 
-from fuzz import check
-
-FUZZ = Path(__file__).resolve().parents[2] / "fuzz"
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+check = import_module("check-fuzz")
 HOST = "x86_64-unknown-linux-gnu"
 
 
 class ParserChecks(unittest.TestCase):
-    def test_runner_fetches_locked_builds_offline_and_runs_all_targets(self):
+    def test_runner_fetches_each_lock_builds_offline_and_runs_all_targets(self):
         calls = Mock()
         env = {"CARGO_NET_OFFLINE": "false"}
-        with patch.object(sys, "argv", ["check.py", "60"]), patch.dict(os.environ, env, clear=True), \
+        with patch.object(sys, "argv", ["check-fuzz.py", "60"]), patch.dict(os.environ, env, clear=True), \
                 patch.object(os, "chdir", calls.chdir), patch.object(os, "umask"), \
                 patch.object(check.resource, "setrlimit"), \
                 patch.object(subprocess, "check_output", side_effect=[f"cargo-fuzz {check.TOOL}", HOST]), \
                 patch.object(subprocess, "run", calls.cargo), patch.object(check, "run_target", calls.target):
             check.main()
-        self.assertEqual(calls.mock_calls, [
-            call.chdir(FUZZ),
-            call.cargo(["cargo", "fetch", "--locked"], check=True),
-            call.cargo(["cargo", "fuzz", "build", "--fuzz-dir", ".", "--target-dir", "target", "--target", HOST],
-                       env={"RUSTUP_TOOLCHAIN": check.NIGHTLY, "CARGO_NET_OFFLINE": "true"}, check=True),
+        expected = [call.chdir(ROOT)]
+        for workspace in (ROOT / "rust/core/fuzz", ROOT / "rust/runtime/fuzz"):
+            expected.extend([
+                call.cargo(["cargo", "fetch", "--locked"], cwd=workspace, check=True),
+                call.cargo(["cargo", "fuzz", "build", "--fuzz-dir", ".", "--target-dir", "target", "--target", HOST],
+                           cwd=workspace, env={"RUSTUP_TOOLCHAIN": check.NIGHTLY, "CARGO_NET_OFFLINE": "true"}, check=True),
+            ])
+        self.assertEqual(calls.mock_calls, expected + [
             *(call.target(name, HOST, 60, False, None) for name in ("frame", "stream", "recovery")),
         ])
 
@@ -63,6 +67,7 @@ class ParserChecks(unittest.TestCase):
     def test_only_failed_run_with_an_emitted_unit_is_retained(self):
         for name, status, emitted in (("frame", 0, True), ("stream", 1, False),
                                       ("frame", 1, True), ("recovery", 1, True)):
+            workspace = "rust/runtime/fuzz" if name == "recovery" else "rust/core/fuzz"
             limit = 1_048_577 if name == "frame" else 4096
             with self.subTest(name=name, status=status, emitted=emitted), tempfile.TemporaryDirectory() as tmp:
                 dest, output = Path(tmp) / "replay", Path(tmp) / "step-output"
@@ -70,7 +75,7 @@ class ParserChecks(unittest.TestCase):
 
                 def fake_target(argv, *, cwd, stdout, stderr, timeout, env):
                     seed.assert_called_once_with(argv[1], name, True)
-                    self.assertEqual(argv[0], FUZZ / "target" / HOST / "release" / name)
+                    self.assertEqual(argv[0], ROOT / workspace / "target" / HOST / "release" / name)
                     self.assertIn(f"-max_len={limit}", argv)
                     self.assertIn("-timeout=5", argv)
                     self.assertIn("-rss_limit_mb=2048", argv)
@@ -102,7 +107,7 @@ class ParserChecks(unittest.TestCase):
                 self.assertEqual({p.name for p in dest.iterdir()}, {"input.bin", "replay.txt"})
                 self.assertEqual((dest / "input.bin").read_bytes(), b"\x00unit\xff")
                 replay = (dest / "replay.txt").read_text()
-                for text in ("a" * 40, check.NIGHTLY, check.TOOL, "\ncd fuzz\n",
+                for text in ("a" * 40, check.NIGHTLY, check.TOOL, f"\ncd {workspace}\n",
                              f'./target/{HOST}/release/{name} "$INPUT" -runs=1 -max_len={limit}'):
                     self.assertIn(text, replay)
                 self.assertNotIn("raw log", replay)

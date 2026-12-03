@@ -4,20 +4,26 @@ on:
   push:
     branches: [main]
     paths:
-      - 'crates/**/src/**/*.rs'
-      - 'crates/**/benches/**/*.rs'
+      - 'rust/**/src/**/*.rs'
+      - 'rust/bridge/ffi/src/**/*.rs'
+      - 'rust/**/benches/**/*.rs'
+      - 'rust/bridge/ffi/benches/**/*.rs'
       - 'proto/**/*.proto'
       - 'buf*.yaml'
-      - 'crates/syntra-core/tests/bench_allocations.rs'
+      - 'rust/core/tests/bench_allocations.rs'
       - 'scripts/benchmark_baseline.py'
-      - 'crates/**/build.rs'
+      - 'rust/**/build.rs'
+      - 'rust/bridge/ffi/build.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/**/Cargo.toml'
-      - 'crates/**/Cargo.lock'
+      - 'rust/**/Cargo.toml'
+      - 'rust/bridge/ffi/Cargo.toml'
+      - 'rust/**/Cargo.lock'
+      - 'rust/bridge/ffi/Cargo.lock'
       - '.cargo/config'
       - '.cargo/config.toml'
       - 'rust-toolchain.toml'
+      - '!rust/*/fuzz/**'
 
 permissions:
   contents: read

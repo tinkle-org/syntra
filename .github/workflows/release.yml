@@ -1,0 +1,342 @@
+name: Release
+
+# Release-plz proposes the shared Cargo/Go version. Only the approved release
+# squash can publish, after both lanes validate that exact source. Cargo keeps
+# its per-crate tags; the final publisher tags the squash vX.Y.Z, the packaging
+# child go/vX.Y.Z, and creates the single GitHub Release on vX.Y.Z.
+#
+# Toolchain split: `validate-release` builds and tests the crates pinned at
+# rust-toolchain.toml's 1.89.0, while the tooling lanes (`release-pr` and
+# `release`) run on stable rustc. The release-plz action bundles its own
+# cargo-semver-checks (hard-pinned inside the action, no input to override;
+# currently 0.51, which declares minimum rustc 1.93.0), and each semver-checks
+# release tracks the current stable rustc, so the 1.89.0 pin must not gate
+# these lanes. The job-level RUSTUP_TOOLCHAIN below overrides the workflow
+# default: the dtolnay action only sets `rustup default`, which an exported
+# RUSTUP_TOOLCHAIN shadows.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Full lowercase SHA of the original, approved release-plz squash on main
+        required: true
+        type: string
+
+# Do not serialize the whole workflow: GitHub replaces older pending runs even
+# with cancel-in-progress: false, which can discard the release-PR merge event.
+# Only release-pr is serialized below; publication must retain every push.
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.89.0"
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+
+# Use only the built-in GITHUB_TOKEN for both Release-plz jobs. RELEASE_PLZ_TOKEN
+# must never be configured or referenced as a credential in this repository.
+# Maintainers approve/retrigger generated PR checks. CARGO_REGISTRY_TOKEN is a
+# separate crates.io credential, exposed only to the gated publication step.
+
+jobs:
+  release-source:
+    name: Identify reviewed release source
+    if: github.repository == 'tinkle-org/syntra' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.proof.outputs.sha }}
+    steps:
+      # Run the verifier from the trusted workflow revision, NOT the retry input.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: proof
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/go_release.py identify
+
+  validate-release:
+    name: Rust release validation
+    needs: [release-source]
+    # Preserve Rust checks on ordinary pushes, but never fall back on a retry.
+    if: needs.release-source.outputs.sha != '' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-source.outputs.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require Buf and local evidence inputs in the retry target
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # Name the expected inputs: globbing the older checkout would miss deleted files.
+          for path in proto/syntra/v1/{capabilities,envelope,errors,events,handshake,recovery_profile,rpc,session}.proto \
+                      buf.yaml buf.gen.yaml scripts/check-generated.py scripts/local_inputs.py; do
+            test -f "$path" || { echo "Release commit is ineligible for retry: missing $path" >&2; exit 1; }
+          done
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "1.89.0"
+          targets: wasm32-unknown-unknown
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          version: "1.59.0"
+          github_token: ${{ github.token }}
+      - name: Install pinned fixture parser
+        run: python3 -m pip install -r scripts/requirements-evidence.txt
+      - name: Validate generated sources and repository protocol fixtures
+        run: |
+          python3 scripts/check-generated.py
+          python3 -B scripts/conformance_evidence.py
+      - name: Locked default and workspace tests
+        run: |
+          cargo test --locked
+          cargo test --locked --workspace
+      - name: Production dependency isolation
+        run: |
+          python3 scripts/cargo_contracts.py isolation
+          python3 scripts/cargo_contracts.py websocket
+          python3 scripts/cargo_contracts.py managed-websocket
+          python3 scripts/cargo_contracts.py http
+      - name: Explicit native and runtime feature tests
+        run: |
+          cargo test --locked -p syntra-net --no-default-features --features managed,proxy,tls-rustls,native-enrollment,http
+          cargo test --locked -p syntra-runtime --no-default-features --features file-store
+      - name: Separate FFI modes and WASM contracts
+        run: |
+          cargo test --locked -p syntra-ffi --no-default-features --features production
+          cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
+          cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          manifest() { jq -er --arg name "$1" '.packages[] | select(.name == $name) | .manifest_path' <<<"$metadata"; }
+          net=$(manifest syntra-net)
+          ffi=$(manifest syntra-ffi)
+          python3 "${net%/*}/tests/target_contract.py"
+          python3 "${ffi%/*}/tests/build_contract.py"
+      - name: Dependency security policy
+        run: |
+          cargo install --locked cargo-deny --version 0.20.2
+          cargo install --locked cargo-audit --version 0.22.2
+          cargo audit --deny warnings
+          cargo deny --locked check advisories licenses sources
+          cargo deny --locked --features syntra-net/http,syntra-net/managed,syntra-net/proxy,syntra-net/tls-rustls,syntra-net/native-enrollment,syntra-runtime/file-store check advisories licenses sources
+          cargo deny --locked --target wasm32-unknown-unknown check advisories licenses sources
+      - name: Production release artifact and ABI exports
+        run: |
+          cargo build --locked --release -p syntra-ffi --no-default-features --features production
+          for symbol in syntra_client_open syntra_host_open syntra_abi_version; do
+            nm -D --defined-only target/release/libsyntra_ffi.so | grep -Eq "[[:space:]]${symbol}$" || (echo "missing production symbol: $symbol" >&2; exit 1)
+          done
+          if nm -D --defined-only target/release/libsyntra_ffi.so | grep -Eq "[[:space:]]syntra_(ffi_|v2_)"; then echo "obsolete ABI in production release artifact" >&2; exit 1; fi
+          if nm -D --defined-only target/release/libsyntra_ffi.so 2>/dev/null | grep -q "syntra_open"; then echo "test-only syntra_open in production release artifact" >&2; exit 1; fi
+      - name: Prepublication package contents (no registry version prerequisite)
+        run: python3 scripts/cargo_contracts.py package
+
+  go-native:
+    name: Go native builds and tests
+    needs: [release-source]
+    if: needs.release-source.outputs.sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/go-sdk.yml
+    with:
+      ref: ${{ needs.release-source.outputs.sha }}
+      artifacts: true
+
+  go-package:
+    name: Go module install tests (linux-${{ matrix.arch }})
+    needs: [release-source, go-native]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      amd64: ${{ steps.install.outputs.amd64 }}
+      arm64: ${{ steps.install.outputs.arm64 }}
+    env:
+      RELEASE_COMMIT: ${{ needs.release-source.outputs.sha }}
+    steps:
+      # Run current packaging code against the approved Git tree, not its scripts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -I scripts/go_release.py download
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: install
+        run: |
+          commit=$(docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/go-native-release:/inputs/go-native-release:ro" \
+            -e RUNNER_TEMP=/inputs \
+            -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_REF -e GITHUB_SHA -e RELEASE_COMMIT -e VERIFY_ARCH \
+            "$GO_IMAGE" python3 -I scripts/go_release.py install)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          printf '%s=%s\n' "$VERIFY_ARCH" "$commit" >> "$GITHUB_OUTPUT"
+        env:
+          VERIFY_ARCH: ${{ matrix.arch }}
+          GO_IMAGE: golang:1.23.12-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db
+      - name: Check for conflicting release refs before publishing crates
+        run: python3 -I scripts/go_release.py preflight
+        env:
+          VERIFIED_PACKAGE: ${{ steps.install.outputs[matrix.arch] }}
+          GH_TOKEN: ${{ github.token }}
+
+  release-plz-release:
+    name: Publish Rust crates
+    needs: [release-source, validate-release, go-native, go-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    if: >-
+      needs.release-source.outputs.sha != '' &&
+      needs.validate-release.result == 'success' &&
+      needs.go-native.result == 'success' &&
+      needs.go-package.result == 'success'
+    permissions:
+      contents: write
+      pull-requests: read
+    environment: crates-io-publish
+    # Tooling lane: stable rustc, not the 1.89.0 crate pin (see header).
+    env:
+      RUSTUP_TOOLCHAIN: "stable"
+    steps:
+      - name: Require one tested Go package commit
+        env:
+          VERIFIED_AMD64: ${{ needs.go-package.outputs.amd64 }}
+          VERIFIED_ARM64: ${{ needs.go-package.outputs.arm64 }}
+        run: '[[ "$VERIFIED_AMD64" =~ ^[0-9a-f]{40}$ && "$VERIFIED_AMD64" == "$VERIFIED_ARM64" ]]'
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-source.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "stable"
+      - name: Run release-plz release
+        uses: MarcoIeni/release-plz-action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  go-release:
+    name: Publish Go module and GitHub Release
+    needs: [release-source, go-package, release-plz-release]
+    if: needs.release-source.outputs.sha != '' && needs.release-plz-release.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: ${{ needs.release-source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -I scripts/go_release.py download
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python3 -I scripts/go_release.py publish
+        env:
+          VERIFIED_AMD64: ${{ needs.go-package.outputs.amd64 }}
+          VERIFIED_ARM64: ${{ needs.go-package.outputs.arm64 }}
+          GH_TOKEN: ${{ github.token }}
+
+  release-plz-pr:
+    name: Release-plz PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.repository == 'tinkle-org/syntra' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
+    # Tooling lane: stable rustc, not the 1.89.0 crate pin (see header).
+    env:
+      RUSTUP_TOOLCHAIN: "stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "stable"
+      - name: Run release-plz release-pr
+        id: release-pr
+        uses: MarcoIeni/release-plz-action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sync both fuzz workspace lockfiles on the generated release PR
+        if: steps.release-pr.outputs.prs_created == 'true'
+        shell: bash
+        env:
+          BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BRANCH" == release-plz-* ]]
+          git fetch --no-tags origin "refs/heads/$BRANCH"
+          head=$(git rev-parse FETCH_HEAD)
+          # Never run Cargo on a contributor's edit to the release branch.
+          gh api "repos/$GITHUB_REPOSITORY/commits/$head" | jq -e --arg base "$GITHUB_SHA" '
+            .author.login == "github-actions[bot]" and .author.id == 41898282 and
+            .committer.login == "web-flow" and .commit.verification.verified and [.parents[].sha] == [$base]
+          ' >/dev/null
+          git switch --detach "$head"
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 update --workspace --manifest-path rust/core/fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path rust/core/fuzz/Cargo.toml
+          cargo +1.89.0 update --workspace --manifest-path rust/runtime/fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path rust/runtime/fuzz/Cargo.toml
+          if git diff --quiet -- rust/core/fuzz/Cargo.lock rust/runtime/fuzz/Cargo.lock; then exit 0; fi
+          core=$(base64 -w0 rust/core/fuzz/Cargo.lock)
+          runtime=$(base64 -w0 rust/runtime/fuzz/Cargo.lock)
+          # shellcheck disable=SC2016 # The variables in the mutation belong to GraphQL.
+          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $core:Base64String!, $runtime:Base64String!) {
+            createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$head,
+              message:{headline:"chore(release): sync fuzz workspace lockfiles"},
+              fileChanges:{additions:[{path:"rust/core/fuzz/Cargo.lock",contents:$core},
+                                      {path:"rust/runtime/fuzz/Cargo.lock",contents:$runtime}]}}) { commit { oid } }
+          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" -f core="$core" -f runtime="$runtime"

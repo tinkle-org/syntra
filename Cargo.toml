@@ -1,18 +1,18 @@
 [workspace]
 members = [
-    "crates/syntra-core",
-    "crates/syntra-runtime",
-    "crates/syntra-net",
-    "crates/syntra-ffi",
-    "crates/syntra-integration",
+    "rust/core",
+    "rust/runtime",
+    "rust/net",
+    "rust/bridge/ffi",
+    "rust/integration",
 ]
 # Default builds select the protocol libraries, native I/O and FFI surface.
 # The reference peer is exercised by explicit integration lanes.
 default-members = [
-    "crates/syntra-core",
-    "crates/syntra-runtime",
-    "crates/syntra-net",
-    "crates/syntra-ffi",
+    "rust/core",
+    "rust/runtime",
+    "rust/net",
+    "rust/bridge/ffi",
 ]
 resolver = "2"
 
@@ -22,8 +22,8 @@ edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Tinkle Messenger"]
-repository = "https://github.com/tinkle-org/syntra-rs"
-homepage = "https://github.com/tinkle-org/syntra-rs"
+repository = "https://github.com/tinkle-org/syntra"
+homepage = "https://github.com/tinkle-org/syntra"
 documentation = "https://docs.rs/syntra-core"
 
 [workspace.dependencies]

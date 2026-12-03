@@ -25,7 +25,7 @@ elif sys.argv[1] == "generate":
         sys.exit("unexpected buf generate arguments")
     if Path.cwd() == root:
         sys.exit("buf generate must not write in the repository")
-    shutil.copytree(root / "stub-output", "crates/syntra-core/src/generated")
+    shutil.copytree(root / "stub-output", "rust/core/src/generated")
 else:
     sys.exit("unexpected buf arguments")
 """
@@ -51,7 +51,7 @@ class CheckGeneratedTests(unittest.TestCase):
         (self.fixture / "nested/a.rs").write_bytes(b"one\ntwo\n")
         self.message = self.fixture / "syntra.v1.rs"
         self.message.write_bytes(DERIVE + HELLO + OTHER)
-        self.output = self.root / "crates/syntra-core/src/generated"
+        self.output = self.root / "rust/core/src/generated"
 
     def invoke(self, *args, success=True):
         result = subprocess.run([sys.executable, self.script, *args], cwd=self.script.parent,
