@@ -1,4 +1,4 @@
-# Rust package release automation for the Syntra workspace.
+# Rust package release automation for the syntra-rs workspace.
 #
 # The crates share `workspace.package.version` and are tagged per-crate as
 # `syntra-<crate>-vX.Y.Z`, which matches release-plz's default
@@ -11,8 +11,9 @@
 [workspace]
 # Only publish when the Release PR merges, never on every push to main.
 release_always = false
-# The final publisher creates one GitHub Release for Cargo and Go together.
-git_release_enable = false
+# Mark `1.0.0-rc.x` releases as pre-releases on GitHub automatically.
+git_release_type = "auto"
+git_release_enable = true
 git_tag_enable = true
 changelog_update = true
 semver_check = true

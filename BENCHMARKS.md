@@ -109,9 +109,9 @@ cargo bench --locked --workspace --features syntra-net/tcp -- --test
 ## Mixed traffic on TCP loopback
 
 The unpublished `syntra-integration` package includes a standalone
-[`mixed_traffic` runner](rust/integration/src/bin/mixed_traffic.rs).
+[`mixed_traffic` runner](crates/syntra-integration/src/bin/mixed_traffic.rs).
 It measures how long small RPCs take to return when bulk traffic shares their
-connection or uses a separate one. The [fixture](rust/integration/src/lib.rs)
+connection or uses a separate one. The [fixture](crates/syntra-integration/src/lib.rs)
 uses one IPv4 loopback listener. Each connection authenticates independently in
 returning mode with the same test credential and fresh traffic keys. With one connection,
 all calls share it; with two, echoes use the first and both bulk directions use
@@ -130,7 +130,7 @@ cargo run --locked --release -p syntra-integration --features measure-heap --bin
 
 The binary tests check whole-block verification, percentile rank, paired
 timestamps, overlap, and the heap measurement window. The
-[`connection_purpose` tests](rust/integration/tests/connection_purpose.rs)
+[`connection_purpose` tests](crates/syntra-integration/tests/connection_purpose.rs)
 check method and object access on both connections, shared caller quota and
 permit reuse, result correlation, and continued interactive use after bulk
 closes. After the fixture marks the account revoked, each connection's next RPC
@@ -199,13 +199,13 @@ establish no production limits, physical-network throughput, or mobile energy co
 `--production-lanes` adds a third topology and **one tagged 8-byte host notification
 per burst in all three topologies**. Without that flag, the runner keeps the original
 workload and output, even when built with `managed-media`. The comparison uses the
-[same burst driver](rust/integration/src/bin/mixed_traffic.rs) for
+[same burst driver](crates/syntra-integration/src/bin/mixed_traffic.rs) for
 one direct connection, two manually opened connections, and the native
-[`LaneClient::tcp` path](rust/integration/src/production_lanes.rs).
+[`LaneClient::tcp` path](crates/syntra-integration/src/production_lanes.rs).
 The latter submits echoes via `call_interactive` and bulk RPCs via media
 reservations with exact request/response bounds. Every accepted socket serves all
 three methods with the same authentication and payload checks. The separate
-[`managed_media_fault` integration test](rust/integration/tests/managed_media_fault.rs)
+[`managed_media_fault` integration test](crates/syntra-integration/tests/managed_media_fault.rs)
 checks which socket received each call by logging dispatches of the *same* method.
 The timed workload exercises generic RPCs, not file transfers, FFI or durable recovery.
 
@@ -245,11 +245,11 @@ The managed client reduced loaded echo and notification p95 in both passes;
 the no-bulk passes did not show a consistent latency advantage. In the bidirectional
 managed case, the cold open was 1.65 / 1.45 ms, and media closed after 253 / 255 ms
 of idle time. These figures do not measure battery use or predict WAN latency.
-The [timing stdout](rust/integration/measurements/production-lanes-release.txt)
-and [separate heap stdout](rust/integration/measurements/production-lanes-heap.txt)
-each contain all 24 rows, including p99. The [provenance record](rust/integration/measurements/provenance.txt)
-includes hashes of both stdout files. The [release](rust/integration/measurements/release.sha256)
-and [heap](rust/integration/measurements/heap.sha256) checksums identify the executables,
+The [timing stdout](crates/syntra-integration/measurements/production-lanes-release.txt)
+and [separate heap stdout](crates/syntra-integration/measurements/production-lanes-heap.txt)
+each contain all 24 rows, including p99. The [provenance record](crates/syntra-integration/measurements/provenance.txt)
+includes hashes of both stdout files. The [release](crates/syntra-integration/measurements/release.sha256)
+and [heap](crates/syntra-integration/measurements/heap.sha256) checksums identify the executables,
 not their stdout; checking either executable hash requires the corresponding binary.
 
 **Collect a new comparison from a clean checkout.** Use a revision containing the final runtime,
@@ -402,7 +402,7 @@ cargo test --locked --release -p syntra-core --test bench_allocations -- --ignor
 
 ### Follow-up: Protobuf request decoding on Linux ARM64
 
-The [main-push run after #55](https://github.com/tinkle-org/syntra/actions/runs/46076555674)
+The [main-push run after #55](https://github.com/tinkle-org/syntra-rs/actions/runs/46076555674)
 compared `34ece84` (Bebop) to `a85467a` (Protobuf). Empty request time rose
 21% and 19% on the two passes; near-limit request time rose 64% and 57%.
 None of the three encrypted-record cases crossed the gate. Both codecs made

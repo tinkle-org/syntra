@@ -35,7 +35,7 @@ jobs:
         run: |
           args=()
           if [[ "$LARGE_FRAME" == true ]]; then args+=(--large-frame); fi
-          python3 scripts/check-fuzz.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"
+          python3 fuzz/check.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"
       - name: Retain only the synthetic failure input and replay instructions
         if: failure() && steps.checks.outcome == 'failure' && steps.checks.outputs.replay == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

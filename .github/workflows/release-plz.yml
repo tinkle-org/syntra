@@ -1,0 +1,236 @@
+name: Release-plz
+
+# Pushes can prepare a release PR. A maintainer must manually dispatch
+# publication on main, selecting the exact merged release-PR squash.
+# Per-crate tags use the default `{{ package }}-v{{ version }}` pattern, which
+# matches the required immutable `syntra-<crate>-vX.Y.Z` scheme.
+#
+# Toolchain split: `validate-release` builds and tests the crates pinned at
+# rust-toolchain.toml's 1.89.0, while the tooling lanes (`release-pr` and
+# `release`) run on stable rustc. The release-plz action bundles its own
+# cargo-semver-checks (hard-pinned inside the action, no input to override;
+# currently 0.51, which declares minimum rustc 1.93.0), and each semver-checks
+# release tracks the current stable rustc, so the 1.89.0 pin must not gate
+# these lanes. The job-level RUSTUP_TOOLCHAIN below overrides the workflow
+# default: the dtolnay action only sets `rustup default`, which an exported
+# RUSTUP_TOOLCHAIN shadows.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Full SHA of a release-PR squash merge on main with the current Buf and local evidence inputs
+        required: true
+        type: string
+
+# Serialize PR preparation only; do not replace pending publication requests.
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.89.0"
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+
+# Use only the built-in GITHUB_TOKEN for both Release-plz jobs. RELEASE_PLZ_TOKEN
+# must never be configured or referenced as a credential in this repository.
+# Maintainers approve/retrigger generated PR checks. CARGO_REGISTRY_TOKEN is a
+# separate crates.io credential, exposed only to the gated publication step.
+
+jobs:
+  validate-release:
+    name: Release validation
+    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Validate manual retry input
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release_commit must be a full lowercase commit SHA" >&2; exit 1; }
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a merged release PR on main for manual retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
+          # Reject pre-rollback release PRs, including the old mixed Rust/Go tree.
+          git cat-file -e "$RELEASE_COMMIT:.github/workflows/native-windows.yml"
+          git cat-file -e "$RELEASE_COMMIT:crates/syntra-ffi/Cargo.toml"
+          test -z "$(git ls-tree --name-only "$RELEASE_COMMIT" -- go)"
+          if git rev-parse --verify "${RELEASE_COMMIT}^2" >/dev/null 2>&1; then
+            echo "manual retries require a squash-merged release commit, not a merge commit" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_COMMIT}/pulls" \
+            --jq 'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == env.RELEASE_COMMIT and (.head.ref | startswith("release-plz-")))' \
+            | python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() == "true" else "commit must be the merge of a release-plz PR on main")'
+      - name: Require Buf and local evidence inputs in the retry target
+        run: |
+          # Name the expected inputs: globbing the older checkout would miss deleted files.
+          for path in proto/syntra/v1/{capabilities,envelope,errors,events,handshake,recovery_profile,rpc,session}.proto \
+                      buf.yaml buf.gen.yaml scripts/check-generated.py scripts/local_inputs.py; do
+            test -f "$path" || { echo "Release commit is ineligible for retry: missing $path" >&2; exit 1; }
+          done
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "1.89.0"
+          targets: wasm32-unknown-unknown
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          version: "1.59.0"
+          github_token: ${{ github.token }}
+      - name: Install pinned fixture parser
+        run: python3 -m pip install -r scripts/requirements-evidence.txt
+      - name: Validate generated sources and repository protocol fixtures
+        run: |
+          python3 scripts/check-generated.py
+          python3 -B scripts/conformance_evidence.py
+      - name: Locked default and workspace tests
+        run: |
+          cargo test --locked
+          cargo test --locked --workspace
+      - name: Production dependency isolation
+        run: |
+          python3 scripts/cargo_contracts.py isolation
+          python3 scripts/cargo_contracts.py websocket
+          python3 scripts/cargo_contracts.py managed-websocket
+          python3 scripts/cargo_contracts.py http
+      - name: Explicit native and runtime feature tests
+        run: |
+          cargo test --locked -p syntra-net --no-default-features --features managed,proxy,tls-rustls,native-enrollment,http
+          cargo test --locked -p syntra-runtime --no-default-features --features file-store
+      - name: Separate FFI modes and WASM contracts
+        run: |
+          cargo test --locked -p syntra-ffi --no-default-features --features production
+          cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
+          cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
+          python3 crates/syntra-net/tests/target_contract.py
+          python3 crates/syntra-ffi/tests/build_contract.py
+      - name: Dependency security policy
+        run: |
+          cargo install --locked cargo-deny --version 0.20.2
+          cargo install --locked cargo-audit --version 0.22.2
+          cargo audit --deny warnings
+          cargo deny --locked check advisories licenses sources
+          cargo deny --locked --features syntra-net/http,syntra-net/managed,syntra-net/proxy,syntra-net/tls-rustls,syntra-net/native-enrollment,syntra-runtime/file-store check advisories licenses sources
+          cargo deny --locked --target wasm32-unknown-unknown check advisories licenses sources
+      - name: Production release artifact and ABI exports
+        run: |
+          cargo build --locked --release -p syntra-ffi --no-default-features --features production
+          for symbol in syntra_client_open syntra_host_open syntra_abi_version; do
+            nm -D --defined-only target/release/libsyntra_ffi.so | grep -Eq "[[:space:]]${symbol}$" || (echo "missing production symbol: $symbol" >&2; exit 1)
+          done
+          if nm -D --defined-only target/release/libsyntra_ffi.so | grep -Eq "[[:space:]]syntra_(ffi_|v2_)"; then echo "obsolete ABI in production release artifact" >&2; exit 1; fi
+          if nm -D --defined-only target/release/libsyntra_ffi.so 2>/dev/null | grep -q "syntra_open"; then echo "test-only syntra_open in production release artifact" >&2; exit 1; fi
+      - name: Prepublication package contents (no registry version prerequisite)
+        run: python3 scripts/cargo_contracts.py package
+
+  release-plz-release:
+    name: Release-plz release
+    needs: [validate-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: read
+    environment: crates-io-publish
+    # Tooling lane: stable rustc, not the 1.89.0 crate pin (see header).
+    env:
+      RUSTUP_TOOLCHAIN: "stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "stable"
+      - name: Run release-plz release
+        uses: MarcoIeni/release-plz-action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  release-plz-pr:
+    name: Release-plz PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
+    # Tooling lane: stable rustc, not the 1.89.0 crate pin (see header).
+    env:
+      RUSTUP_TOOLCHAIN: "stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: "stable"
+      - name: Run release-plz release-pr
+        id: release-pr
+        uses: MarcoIeni/release-plz-action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sync the fuzz workspace lockfile on the generated release PR
+        if: steps.release-pr.outputs.prs_created == 'true'
+        shell: bash
+        env:
+          BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$BRANCH" == release-plz-* ]]
+          git fetch --no-tags origin "refs/heads/$BRANCH"
+          head=$(git rev-parse FETCH_HEAD)
+          # Never run Cargo on a contributor's edit to the release branch.
+          gh api "repos/$GITHUB_REPOSITORY/commits/$head" | jq -e --arg base "$GITHUB_SHA" '
+            .author.login == "github-actions[bot]" and .commit.verification.verified and [.parents[].sha] == [$base]
+          ' >/dev/null
+          git switch --detach "$head"
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 update --workspace --manifest-path fuzz/Cargo.toml
+          cargo +1.89.0 fetch --locked --manifest-path fuzz/Cargo.toml
+          if git diff --quiet -- fuzz/Cargo.lock; then exit 0; fi
+          # shellcheck disable=SC2016 # The variables in the mutation belong to GraphQL.
+          gh api graphql -f query='mutation($repo:String!, $branch:String!, $head:GitObjectID!, $lock:Base64String!) {
+            createCommitOnBranch(input:{branch:{repositoryNameWithOwner:$repo,branchName:$branch},expectedHeadOid:$head,
+              message:{headline:"chore(release): sync fuzz workspace lockfile"},
+              fileChanges:{additions:[{path:"fuzz/Cargo.lock",contents:$lock}]}}) { commit { oid } }
+          }' -f repo="$GITHUB_REPOSITORY" -f branch="$BRANCH" -f head="$head" -f lock="$(base64 -w0 fuzz/Cargo.lock)"

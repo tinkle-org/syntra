@@ -15,13 +15,6 @@ CASES = {
 }
 
 
-def core_dir(tree):
-    for core in (tree / "rust/core", tree / "crates/syntra-core"):
-        if (core / "Cargo.toml").is_file():
-            return core
-    raise FileNotFoundError(f"No syntra-core manifest in {tree}")
-
-
 def build_benches(tree):
     output = subprocess.check_output([
         "cargo", "bench", "--locked", "-p", "syntra-core", "--bench", "frame_codec",
@@ -58,14 +51,13 @@ def suspects(directory):
 def measure(old, new, directory):
     directory.mkdir()  # Never accept estimates left by a previous attempt.
     for (tree, binaries), option in [(old, "--save-baseline"), (new, "--baseline")]:
-        core = core_dir(tree)
         for bench, (prefix, sizes) in CASES.items():
             select = "|".join(map(str, sizes))
             subprocess.run([
                 binaries[bench], "--bench", f"^{prefix}/({select})$", option, "old", "--noplot",
                 "--warm-up-time", "0.5", "--measurement-time", "1", "--sample-size", "30",
                 "--confidence-level", "0.95",
-            ], cwd=core, env={**os.environ, "CRITERION_HOME": str(directory)}, check=True)
+            ], cwd=tree / "crates/syntra-core", env={**os.environ, "CRITERION_HOME": str(directory)}, check=True)
     return suspects(directory)
 
 
@@ -91,8 +83,4 @@ def compare(old, new, out):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--core-dir"]:
-        tree, = sys.argv[2:]
-        print(core_dir(Path(tree)))
-    else:
-        compare(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    compare(*(Path(arg).resolve() for arg in sys.argv[1:]))

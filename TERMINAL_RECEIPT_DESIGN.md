@@ -10,7 +10,7 @@ client acknowledgement, and loss never restores authority or permits replay.
 
 Override `syntra_net::pump::AuthenticatorFactory::terminal_receipt(identity)` to
 return `Some(syntra_runtime::terminal::Policy)` for the intended verified binding.
-The default returns `None`. In `rust/net/src/pump.rs`, the factory runs
+The default returns `None`. In `crates/syntra-net/src/pump.rs`, the factory runs
 with the confirmed `VerifiedIdentity`; bind the adapter to that exact
 scope/enrollment, not to untrusted request metadata.
 
@@ -73,7 +73,7 @@ every superseding denial in the typed adapter. Method authorization still runs.
 
 ## Return the handler outcome promptly
 
-Override `Handler::handle_with_context` in `rust/runtime/src/host.rs`.
+Override `Handler::handle_with_context` in `crates/syntra-runtime/src/host.rs`.
 It receives the SDK-created `RequestContext` and execution lease. Existing
 handlers default to `handle_with_execution`; forwarding adapters must preserve
 that context and lease path. `AllowAll` forwards it, but is not a production
@@ -116,8 +116,8 @@ constructed from public request IDs or transferred to a new connection.
 
 ## Implement fresh typed authority
 
-`rust/runtime/src/host_terminal.rs` defines the public API, re-exported as
-`syntra_runtime::terminal` by `rust/runtime/src/lib.rs`:
+`crates/syntra-runtime/src/host_terminal.rs` defines the public API, re-exported as
+`syntra_runtime::terminal` by `crates/syntra-runtime/src/lib.rs`:
 
 - `Authority::observe(Option<Transition>) -> BoxFuture<'_, Observation>` starts a
   fresh authoritative read. `None` requests ordinary pre-reservation validity.
@@ -201,9 +201,10 @@ granularity and documents coarser resolution on some platforms, including Window
 the former 1 ms bound left only 0.5 ms, below even the documented granularity.
 This conservative floor is not a real-time scheduling guarantee or a DB latency
 allowance: timer delay plus read completion must fit the remaining prior freshness.
-The idle tests use real encrypted TCP and a shared, test-driven elapsed clock.
-They observe an authority read after each of six 65 ms intervals, modeling a
-15 ms late wake at the minimum bound without relying on OS scheduling latency.
+For example, the deterministic idle regression models a 15 ms late wake at the
+minimum (65 ms between prompt reads) for six intervals. The real TCP regression
+also keeps a native-clock connection idle for 350 ms before retirement. Neither
+establishes a universal platform latency bound.
 A new read must finish before prior freshness expires and the operation cutoff;
 a late read cannot renew stale authority. Future construction and polling must
 not block the executor.
@@ -216,8 +217,8 @@ read lock; an expired interval or published denial cannot be repaired by a read.
 
 ## Fencing, full-frame barrier, and handoff
 
-The runtime coordinator in `rust/runtime/src/host_terminal.rs` and native
-pump in `rust/net/src/pump.rs` implement this sequence:
+The runtime coordinator in `crates/syntra-runtime/src/host_terminal.rs` and native
+pump in `crates/syntra-net/src/pump.rs` implement this sequence:
 
 1. Validate policy, native TCP support, call ownership, revision, time, and size.
 2. Recheck the same frame limit and encode **every** candidate success `Frame`
@@ -325,10 +326,9 @@ establish bulk-transfer capacity.
 | Composition | Terminal receipt status |
 | --- | --- |
 | Native encrypted TCP with factory policy and context-aware handler | Supported |
-| Go provider gateway over encrypted TCP | [Direct methods and configured wrapper operations](rust/bridge/go/README.go.md#terminal-receipts) |
-| Actual Host recovery attachment on the coordinated path | Runtime tests cover fencing and retirement before transition; this does not establish a Go terminal/recovery composition |
+| Actual Host recovery attachment on the coordinated path | Fenced/retired before transition; runtime-tested |
 | Raw/custom record or plaintext frame driver | Unsupported; refuses before terminal effects |
-| WASM or the C frame-pump API | Unsupported |
+| WASM or FFI | Unsupported; portable compilation/ABI tests do not enable it |
 | WS/WSS or HTTP/HTTPS | Unsupported; policy refused before terminal effects |
 | Terminal policy plus independent generic connection guard | Configuration refused |
 
@@ -350,11 +350,11 @@ cargo +1.89.0 test --locked -p syntra-net --no-default-features --features tcp
 cargo +1.89.0 test --locked --workspace
 ```
 
-Runtime coverage includes `rust/runtime/src/host_terminal.rs`,
-`rust/runtime/tests/terminal_receipt.rs`, and
-`rust/runtime/src/host_recovery_tests.rs`. Native coverage is in
-`rust/net/tests/terminal_receipt.rs` and
-`rust/net/src/pump/terminal_failure_tests.rs`. These exercise:
+Runtime coverage includes `crates/syntra-runtime/src/host_terminal.rs`,
+`crates/syntra-runtime/tests/terminal_receipt.rs`, and
+`crates/syntra-runtime/src/host_recovery_tests.rs`. Native coverage is in
+`crates/syntra-net/tests/terminal_receipt.rs` and
+`crates/syntra-net/src/pump/terminal_failure_tests.rs`. These exercise:
 
 - Exact/private ownership, stable newer revisions, and disabled/unsupported preflight.
   An encrypted TCP peer receives a 1,024-byte result for `u64::MAX`; a policy
@@ -390,12 +390,8 @@ withdrawal evidence.
 Fake elapsed sources and paused time drive runtime cases. The partial-ordinary-
 frame success regression uses reservation notification and a driven elapsed clock
 over real encrypted TCP. Its separate exact-cutoff case keeps authority fresh at
-50 ms and proves partial output aborts with zero commits.
-
-After the six idle refreshes, one connection delivers the exact receipt and
-retires. A separate connection fails closed at the exact 100 ms freshness
-boundary: a late refresh cannot revive authority, and no commit occurs. The
-immediate receipt test still uses the native clock.
+50 ms and proves partial output aborts with zero commits. Native idle tests cover
+minimum-bound refresh and expiry independently of successful retirement.
 
 Native TCP fixtures use in-memory authority and establish SDK integration, not
 durable database behavior, application acceptance, platform suspend behavior or
