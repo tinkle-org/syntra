@@ -1,6 +1,7 @@
 """Release automation must preserve merge events and publication gates."""
 
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import tomllib
@@ -116,30 +117,99 @@ class ReleaseWorkflowTests(unittest.TestCase):
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["release-plz-pr"]["if"], "github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'push' && github.ref == 'refs/heads/main'")
         steps = jobs["validate-release"]["steps"]
-        self.assertNotIn("if", steps[0])
-        self.assertIn('test "$GITHUB_REF" = refs/heads/main', steps[0]["run"])
-        self.assertIn('[[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]', steps[0]["run"])
-        proof, = [step for step in steps if "git merge-base" in step.get("run", "")]
+        proof = steps[1]
         self.assertNotIn("if", proof)
-        for guard in ('git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main',
-                      'git cat-file -e "$RELEASE_COMMIT:.github/workflows/native-windows.yml"',
-                      'git cat-file -e "$RELEASE_COMMIT:crates/syntra-ffi/Cargo.toml"',
-                      'test -z "$(git ls-tree --name-only "$RELEASE_COMMIT" -- go)"',
-                      'git rev-parse --verify "${RELEASE_COMMIT}^2"',
+        self.assertEqual(proof["env"]["RELEASE_COMMIT"], "${{ inputs.release_commit }}")
+        for guard in ('git merge-base --is-ancestor "$commit" "$GITHUB_SHA"',
+                      'git cat-file -e "$commit:.github/workflows/native-windows.yml"',
+                      'git cat-file -e "$commit:crates/syntra-ffi/Cargo.toml"',
+                      'git ls-tree --name-only "$commit" -- go',
+                      'test -z "$go_tree"', 'git rev-parse --verify "${commit}^2"',
                       '.merged_at != null', '.base.ref == "main"',
                       '.merge_commit_sha == env.RELEASE_COMMIT', 'startswith("release-plz-")'):
             self.assertIn(guard, proof["run"])
+        self.assertEqual(jobs["validate-release"]["outputs"]["release_commit"],
+                         f"${{{{ steps.{proof['id']}.outputs.release_commit }}}}")
+        release_steps = jobs["release-plz-release"]["steps"]
+        self.assertEqual(release_steps[1]["env"]["RELEASE_COMMIT"],
+                         "${{ needs.validate-release.outputs.release_commit }}")
+        self.assertNotIn("inputs.release_commit", str(release_steps))
         eligibility, = [step for step in steps if "buf.gen.yaml" in step.get("run", "")]
         self.assertNotIn("if", eligibility)
         setup, = [step for step in steps if step.get("uses", "").startswith("bufbuild/buf-setup-action@")]
         self.assertLess(steps.index(proof), steps.index(eligibility))
         self.assertLess(steps.index(eligibility), steps.index(setup))
-        for name in ("validate-release", "release-plz-release"):
-            checkout, = [step for step in jobs[name]["steps"] if step.get("uses", "").startswith("actions/checkout@")]
-            self.assertEqual(checkout["with"]["ref"], "${{ inputs.release_commit }}")
-            self.assertEqual(checkout["with"]["persist-credentials"], "false")
-            if name == "validate-release":
-                self.assertLess(steps.index(checkout), steps.index(proof))
+        for job_steps in (steps, release_steps):
+            checkout, = [step for step in job_steps if step.get("uses", "").startswith("actions/checkout@")]
+            self.assertEqual(checkout, job_steps[0])
+            self.assertEqual(checkout["with"], {
+                "ref": "${{ github.sha }}", "fetch-depth": "0", "persist-credentials": "false",
+            })
+            self.assertEqual(job_steps[1]["shell"], "bash")
+            self.assertNotIn("continue-on-error", job_steps[1])
+
+    def test_release_selection_checks_out_only_the_proven_commit(self):
+        jobs = self.workflow["jobs"]
+        prove = jobs["validate-release"]["steps"][1]["run"]
+        publish = jobs["release-plz-release"]["steps"][1]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True,
+                                               stderr=subprocess.PIPE).strip()
+
+            def commit(message):
+                git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-b", "main")
+            for path in (".github/workflows/native-windows.yml", "crates/syntra-ffi/Cargo.toml"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).touch()
+            git("add", ".")
+            release = commit("eligible historical release")
+            snapshot = commit("dispatch snapshot")
+            later = commit("main advanced after dispatch")
+            git("update-ref", "refs/remotes/origin/main", later)
+            output = root / "step-output"
+
+            def select(script, target, api_result="true"):
+                git("switch", "--detach", snapshot)
+                output.write_text("")
+                env = dict(os.environ, GITHUB_REF="refs/heads/main", GITHUB_SHA=snapshot,
+                           GITHUB_REPOSITORY="owner/repo", GITHUB_OUTPUT=str(output),
+                           RELEASE_COMMIT=target, TEST_PR_MATCH=api_result)
+                stub = '''gh() {
+                    test "$2" = "repos/owner/repo/commits/$RELEASE_COMMIT/pulls" || return 1
+                    printf '%s\\n' "$TEST_PR_MATCH"
+                }
+                '''
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", stub + script],
+                                        cwd=root, env=env, capture_output=True, text=True)
+                return result, git("rev-parse", "HEAD"), output.read_text()
+
+            result, head, selected = select(prove, release)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(head, release)
+            self.assertEqual(selected, f"release_commit={release}\n")
+            result, head, _ = select(publish, selected.strip().split("=", 1)[1])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(head, release)
+
+            for label, script, target, api_result in (
+                ("not a commit SHA", prove, "main", "true"),
+                ("not in dispatch snapshot", prove, later, "true"),
+                ("not a merged release PR", prove, release, "false"),
+                ("missing validation output", publish, "", "true"),
+                ("publication outside dispatch snapshot", publish, later, "true"),
+            ):
+                with self.subTest(label=label):
+                    result, head, selected = select(script, target, api_result)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(head, snapshot)
+                    self.assertEqual(selected, "")
 
     def test_retry_target_must_supply_its_own_generation_inputs(self):
         steps = self.workflow["jobs"]["validate-release"]["steps"]

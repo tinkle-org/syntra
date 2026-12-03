@@ -50,36 +50,43 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      release_commit: ${{ steps.select-release.outputs.release_commit }}
     steps:
-      - name: Validate manual retry input
-        env:
-          RELEASE_COMMIT: ${{ inputs.release_commit }}
-        run: |
-          test "$GITHUB_REF" = refs/heads/main
-          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release_commit must be a full lowercase commit SHA" >&2; exit 1; }
-      - name: Checkout repository
+      - name: Checkout dispatch snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a merged release PR on main for manual retry
+      - name: Prove and select the manual release commit
+        id: select-release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
-          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release_commit must be a full lowercase commit SHA" >&2; exit 1; }
+          commit=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")
+          test "$commit" = "$RELEASE_COMMIT"
+          # Only materialize commits already in main's history at dispatch time.
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA" || { echo "release_commit must be in the dispatch snapshot of main" >&2; exit 1; }
           # Reject pre-rollback release PRs, including the old mixed Rust/Go tree.
-          git cat-file -e "$RELEASE_COMMIT:.github/workflows/native-windows.yml"
-          git cat-file -e "$RELEASE_COMMIT:crates/syntra-ffi/Cargo.toml"
-          test -z "$(git ls-tree --name-only "$RELEASE_COMMIT" -- go)"
-          if git rev-parse --verify "${RELEASE_COMMIT}^2" >/dev/null 2>&1; then
+          git cat-file -e "$commit:.github/workflows/native-windows.yml"
+          git cat-file -e "$commit:crates/syntra-ffi/Cargo.toml"
+          go_tree=$(git ls-tree --name-only "$commit" -- go)
+          test -z "$go_tree"
+          if git rev-parse --verify "${commit}^2" >/dev/null 2>&1; then
             echo "manual retries require a squash-merged release commit, not a merge commit" >&2
             exit 1
           fi
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_COMMIT}/pulls" \
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${commit}/pulls" \
             --jq 'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == env.RELEASE_COMMIT and (.head.ref | startswith("release-plz-")))' \
             | python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() == "true" else "commit must be the merge of a release-plz PR on main")'
+          git switch --detach "${commit}^{commit}"
+          test "$(git rev-parse HEAD)" = "$commit"
+          printf 'release_commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
       - name: Require Buf and local evidence inputs in the retry target
         run: |
           # Name the expected inputs: globbing the older checkout would miss deleted files.
@@ -160,12 +167,23 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "stable"
     steps:
-      - name: Checkout repository
+      - name: Checkout dispatch snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Select the commit proven by release validation
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.validate-release.outputs.release_commit }}
+        run: |
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "missing or invalid validated release commit" >&2; exit 1; }
+          commit=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")
+          test "$commit" = "$RELEASE_COMMIT"
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          git switch --detach "${commit}^{commit}"
+          test "$(git rev-parse HEAD)" = "$commit"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
