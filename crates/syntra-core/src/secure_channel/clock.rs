@@ -135,7 +135,9 @@ mod native {
     impl ElapsedSource for NativeSource {
         fn elapsed(&self) -> Option<Duration> {
             // Windows 10+/Server 2016+; includes sleep/hibernate, unlike unbiased time.
-            #[link(name = "kernel32")]
+            // The MSVC SDK exposes QueryInterruptTime through Mincore.lib.
+            #[cfg_attr(target_env = "msvc", link(name = "mincore"))]
+            #[cfg_attr(not(target_env = "msvc"), link(name = "kernel32"))]
             unsafe extern "system" {
                 fn QueryInterruptTime(interrupt_time: *mut u64);
             }

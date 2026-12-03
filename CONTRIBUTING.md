@@ -4,7 +4,7 @@ Run commands from the repository root. **Rust 1.89.0 is the toolchain**;
 the crate MSRV floor of **1.89** is an API/build compatibility constraint,
 not a secure-runtime recommendation. Production binaries must be built with
 a security-patched toolchain. Current dependency versions include
-`snow =0.10.0`, `getrandom 0.3`, `tokio 1`, `tungstenite`/`tokio-tungstenite`
+`snow =0.10.3`, `getrandom 0.4` in core, `tokio 1`, `tungstenite`/`tokio-tungstenite`
 0.30 and `rustls 0.23`. Keep dependency versions and checksums consistent
 unless updating them is part of the change.
 

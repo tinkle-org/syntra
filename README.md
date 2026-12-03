@@ -30,8 +30,8 @@ security-patched toolchain. Current dependency pins are:
 | Dependency | Version |
 | --- | --- |
 | `prost` | =0.14.6 |
-| `snow` | =0.10.0 |
-| `getrandom` | 0.3 |
+| `snow` | =0.10.3 |
+| `getrandom` (core) | 0.4 |
 | `tokio` | 1 |
 | `tungstenite` / `tokio-tungstenite` | 0.30 |
 | `rustls` | 0.23 |
@@ -310,8 +310,12 @@ and full-state persistence under `(principal, stable stream, generation, checkpo
 `recovery::persistence::FileRecoveryStore`, available on native targets with
 `syntra-runtime/file-store`, is a single-writer full-record reference with atomic
 replacement and uncertainty reporting, not encrypted credential
-storage or a production source/history database. A digest or memory store is not
-durable-effect evidence. See [the persistence source contract](crates/syntra-runtime/src/recovery/persistence.rs)
+storage or a production source/history database. On Windows, use a private
+directory on a local NTFS volume. Initialize the store once before restricting
+write access to its parent: the first open must flush the parent even when the
+directory already exists. Later opens do not need parent write access.
+A digest or memory store is not durable-effect evidence.
+See [the persistence source contract](crates/syntra-runtime/src/recovery/persistence.rs)
 for ownership and storage assumptions. WASM embedders supply their own durable
 store; the native ABI has a separate
 [typed recovery-client contract](crates/syntra-ffi/include/syntra_recovery.h).
@@ -488,7 +492,7 @@ cargo deny --locked check advisories licenses sources
 
 CI uses Rust **1.89.0**. Root tests and benchmarks require no Docker. PR/main CI
 runs formatting, clippy, locked tests, FFI contract, WASM compile,
-generation drift and security jobs, with required macOS native validation.
+generation drift and security jobs, with required native validation on macOS and Windows.
 Scheduled validation periodically rechecks Linux, macOS and Windows and adds
 coverage and vulnerability scans. See [CONTRIBUTING.md](CONTRIBUTING.md),
 [crates/syntra-integration/README.md](crates/syntra-integration/README.md)

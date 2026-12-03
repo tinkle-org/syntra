@@ -2,7 +2,7 @@
 #![cfg(all(feature = "tcp", not(target_arch = "wasm32")))]
 use futures_util::future::BoxFuture;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -48,7 +48,7 @@ struct AuthorityFixture {
     reads: AtomicUsize,
     mode: AtomicUsize,
     committed: Notify,
-    pending_observed: Notify,
+    pending_observed: AtomicBool,
     reserved: Notify,
     release: Notify,
     trace: Arc<EventTrace>,
@@ -65,7 +65,7 @@ impl AuthorityFixture {
             reads: AtomicUsize::new(0),
             mode: AtomicUsize::new(mode),
             committed: Notify::new(),
-            pending_observed: Notify::new(),
+            pending_observed: AtomicBool::new(false),
             reserved: Notify::new(),
             release: Notify::new(),
             trace: Arc::new(EventTrace::new()),
@@ -99,7 +99,7 @@ impl Authority for AuthorityFixture {
                     outcome_id,
                 },
                 None => {
-                    self.pending_observed.notify_one();
+                    self.pending_observed.store(true, Ordering::SeqCst);
                     OutcomeEvidence::OwnedPending(withdrawal)
                 }
             }
@@ -510,29 +510,53 @@ async fn encrypted_tcp_exact_receipt_and_retirement() {
     host.close().await;
 }
 /// The watchdog observes the owned withdrawal while the result is still unresolved.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn encrypted_tcp_serves_the_authoritative_outcome_not_the_request_payload() {
-    for (mode, expected) in [(6, &b""[..]), (7, &b"resolved"[..])] {
+    let time = ManualTime::new();
+    for (mode, expected) in [(6, &b""[..]), (7, &b"retired"[..])] {
         let authority = AuthorityFixture::new(mode);
-        let (client, host) = pair(authority.clone(), b"resolved".to_vec(), true).await;
+        let (client, host) = controlled_pair_with_clock(
+            authority.clone(),
+            Arc::new(Gate::default()),
+            Some(time.clock.clone()),
+        )
+        .await;
         let conn = client.conn.clone();
         let call = tokio::spawn(async move { conn.call(CHOICE, b"guess".to_vec(), 2000).await });
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            authority.pending_observed.notified(),
+        wait_for_fixture_state(
+            || authority.state.lock().unwrap().1.is_some() || call.is_finished(),
+            "outcome withdrawal was not recorded",
         )
-        .await
-        .unwrap();
+        .await;
+        assert!(!call.is_finished(), "call ended before the watchdog tick");
+        assert!(!authority.pending_observed.load(Ordering::SeqCst));
+
+        // Drive the real watchdog after withdrawal: past its 50 ms interval but
+        // still inside the 100 ms freshness window. The callback remains held.
+        tokio::time::advance(Duration::from_millis(65)).await;
+        wait_for_fixture_state(
+            || authority.pending_observed.load(Ordering::SeqCst) || host.is_closed(),
+            "watchdog did not read pending outcome evidence",
+        )
+        .await;
+        assert!(
+            authority.pending_observed.load(Ordering::SeqCst),
+            "host closed before the watchdog observed the pending withdrawal"
+        );
+        assert!(!host.is_closed());
+        assert!(host.host.terminal_coordinator().unwrap().raw_allowed());
         assert!(!call.is_finished());
         assert!(host.host.notify(b"ordinary".to_vec()).await.is_err());
         authority.release.notify_one();
+        wait_for_fixture_state(|| call.is_finished(), "authoritative result did not arrive").await;
         let result = call.await.unwrap().unwrap();
         assert_eq!(result, expected);
-        closed(&host).await;
+        wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
         assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
         client.close().await;
         host.close().await;
     }
+    time.finish().await;
 }
 
 #[tokio::test]
@@ -636,22 +660,30 @@ async fn authoritative_external_unknown_stale_wrong_owner_never_emit_success() {
     }
 }
 /// Owned evidence bridges callback delay without restoring ordinary output permission.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn commit_before_callback_return_is_observed_but_not_sent_early() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(5);
-    let (client, host) = pair(authority.clone(), b"retired".to_vec(), true).await;
+    let (client, host) = controlled_pair_with_clock(
+        authority.clone(),
+        Arc::new(Gate::default()),
+        Some(time.clock.clone()),
+    )
+    .await;
     let conn = client.conn.clone();
     let call = tokio::spawn(async move { conn.call(METHOD, vec![], 2000).await });
-    authority.committed.notified().await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_fixture_signal(&authority.committed, "commit did not start").await;
+    time.advance_watchdog_reads(&authority, &host, 3).await;
     assert!(!host.is_closed(), "own commit is not a generic revocation");
     assert!(!call.is_finished(), "callback completion still required");
     assert!(host.host.notify(b"protected".to_vec()).await.is_err());
     authority.release.notify_one();
+    wait_for_fixture_state(|| call.is_finished(), "commit receipt did not arrive").await;
     assert_eq!(call.await.unwrap().unwrap(), b"retired");
-    closed(&host).await;
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 /// Deadline closes reporting while the retained commit task still holds its lease.
 #[tokio::test]
@@ -999,6 +1031,28 @@ impl ManualTime {
             })),
         }
     }
+    /// Let the real watchdog run 15 ms late each time, still inside the 100 ms bound.
+    async fn advance_watchdog_reads(
+        &self,
+        authority: &AuthorityFixture,
+        host: &tcp::HostHandle,
+        count: usize,
+    ) {
+        let coordinator = host.host.terminal_coordinator().unwrap();
+        assert_eq!(coordinator.read_timeout(), Duration::from_millis(100));
+        for _ in 0..count {
+            let before = authority.reads.load(Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(65)).await;
+            wait_for_fixture_state(
+                || authority.reads.load(Ordering::SeqCst) > before || host.is_closed(),
+                "watchdog did not refresh",
+            )
+            .await;
+            assert!(!host.is_closed());
+            assert!(coordinator.raw_allowed());
+        }
+    }
+
     /// Cancel and join the ready task before leaving the test runtime.
     async fn finish(mut self) {
         let awake = self.awake.take().unwrap();
@@ -1016,7 +1070,7 @@ impl Drop for ManualTime {
 }
 
 /// Bound fixture progress in wall time even when ManualTime prevents timer advance.
-async fn wait_for_fixture_state(ready: impl Fn() -> bool, message: &str) {
+async fn wait_for_fixture_state(mut ready: impl FnMut() -> bool, message: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "{message}");
@@ -1024,11 +1078,20 @@ async fn wait_for_fixture_state(ready: impl Fn() -> bool, message: &str) {
     }
 }
 
-/// Prompt authority survives six idle refreshes with a simulated 15 ms wakeup
-/// delay at the minimum policy bound, but a full missed freshness window still fences.
-#[tokio::test(start_paused = true)]
-async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
-    let time = ManualTime::new();
+async fn wait_for_fixture_signal(signal: &Notify, message: &str) {
+    let mut notified = std::pin::pin!(signal.notified());
+    wait_for_fixture_state(|| notified.as_mut().enable(), message).await;
+}
+
+async fn join_fixture_task<T>(task: tokio::task::JoinHandle<T>, message: &str) -> T {
+    wait_for_fixture_state(|| task.is_finished(), message).await;
+    task.await.unwrap()
+}
+
+/// Drive each idle wake 15 ms late without letting OS scheduling spend freshness.
+async fn idle_refreshed_pair(
+    time: &ManualTime,
+) -> (Arc<AuthorityFixture>, tcp::ClientHandle, tcp::HostHandle) {
     let authority = AuthorityFixture::new(0);
     let (client, host) = controlled_pair_with_clock(
         authority.clone(),
@@ -1036,25 +1099,18 @@ async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
         Some(time.clock.clone()),
     )
     .await;
-    let coordinator = host.host.terminal_coordinator().unwrap();
-    assert_eq!(coordinator.read_timeout(), Duration::from_millis(100));
     // Settle the owner's initial watchdog read at t=0.
     tokio::task::yield_now().await;
-    for _ in 0..6 {
-        let before = authority.reads.load(Ordering::SeqCst);
-        tokio::time::advance(Duration::from_millis(65)).await;
-        let wall_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while authority.reads.load(Ordering::SeqCst) == before && !host.is_closed() {
-            assert!(
-                std::time::Instant::now() < wall_deadline,
-                "watchdog did not refresh"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(!host.is_closed());
-        assert!(coordinator.raw_allowed());
-        assert!(authority.reads.load(Ordering::SeqCst) > before);
-    }
+    time.advance_watchdog_reads(&authority, &host, 6).await;
+    assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
+    (authority, client, host)
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
+    let time = ManualTime::new();
+    let (authority, client, host) = idle_refreshed_pair(&time).await;
+    let coordinator = host.host.terminal_coordinator().unwrap();
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(
         !coordinator.raw_allowed(),
@@ -1070,23 +1126,19 @@ async fn idle_minimum_bound_refreshes_with_timer_margin_then_expires_exactly() {
     time.finish().await;
 }
 
-/// Real idle TCP stays open and completes retirement with native elapsed time.
-/// The driven-clock test above checks minimum-bound refresh counts and expiry.
-#[tokio::test]
-async fn real_idle_minimum_bound_refreshes_before_retirement() {
-    let authority = AuthorityFixture::new(0);
-    let (client, host) = pair(authority.clone(), b"retired".to_vec(), true).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    assert!(!host.is_closed());
-    assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        client.conn.call(METHOD, vec![], 2000).await.unwrap(),
-        b"retired"
-    );
-    closed(&host).await;
+#[tokio::test(start_paused = true)]
+async fn idle_minimum_bound_refreshes_before_retirement() {
+    let time = ManualTime::new();
+    let (authority, client, host) = idle_refreshed_pair(&time).await;
+    let conn = client.conn.clone();
+    let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 2000).await });
+    wait_for_fixture_state(|| receipt.is_finished(), "retirement receipt not received").await;
+    assert_eq!(receipt.await.unwrap().unwrap(), b"retired");
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
     assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 
 /// A full multi-record ordinary frame finishes before commit; queued output is dropped.
@@ -1287,25 +1339,51 @@ async fn partial_ordinary_frame_exact_write_cutoff_aborts_before_commit_with_fre
 }
 
 /// Stalled ordinary ciphertext cannot be spliced with a terminal result or trigger commit.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_partial_frame_aborts_without_mutation_or_receipt_splice() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(0);
     let gate = Arc::new(Gate::default());
-    let (client, host) = controlled_pair(authority.clone(), gate.clone()).await;
+    let (client, host) = join_fixture_task(
+        tokio::spawn(controlled_pair_with_clock(
+            authority.clone(),
+            gate.clone(),
+            Some(time.clock.clone()),
+        )),
+        "TCP fixture did not connect",
+    )
+    .await;
     gate.pause_after(11);
     let conn = client.conn.clone();
-    let ordinary = tokio::spawn(async move {
+    let mut ordinary = tokio::spawn(async move {
         conn.call("/example.Authority/Echo", vec![42; 200_000], 2000)
             .await
     });
-    gate.blocked.notified().await;
-    assert!(client.conn.call(METHOD, vec![], 400).await.is_err());
-    closed(&host).await;
+    tokio::select! {
+        _ = &mut ordinary => panic!("echo finished before its partial write stalled"),
+        () = wait_for_fixture_signal(&gate.blocked, "echo writer did not block") => {}
+    }
+    let conn = client.conn.clone();
+    let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 400).await });
+    wait_for_fixture_signal(&authority.reserved, "receipt did not reach the barrier").await;
+    assert!(!host.is_closed() && !ordinary.is_finished() && !receipt.is_finished());
+
+    // Cross the 50 ms write cutoff with the gate still closed and both RPCs unexpired.
+    tokio::time::advance(Duration::from_millis(51)).await;
+    wait_for_fixture_state(|| host.is_closed(), "stalled write did not close the host").await;
+    assert!(join_fixture_task(ordinary, "echo did not abort")
+        .await
+        .is_err());
+    assert!(join_fixture_task(receipt, "receipt did not abort")
+        .await
+        .is_err());
     assert_eq!(authority.commits.load(Ordering::SeqCst), 0);
-    gate.release();
-    assert!(ordinary.await.unwrap().is_err());
-    client.close().await;
-    host.close().await;
+    join_fixture_task(
+        tokio::spawn(async move { tokio::join!(client.close(), host.close()) }),
+        "TCP fixture did not shut down",
+    )
+    .await;
+    time.finish().await;
 }
 
 /// External denial blocks the remainder of a partially handed-off receipt.
@@ -1328,21 +1406,30 @@ async fn partial_receipt_is_not_reencrypted_and_external_denial_aborts_remainder
 }
 
 /// Temporary backpressure resumes the same ciphertext sequence exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn partial_receipt_completes_same_encrypted_stream_after_backpressure() {
+    let time = ManualTime::new();
     let authority = AuthorityFixture::new(0);
     let gate = Arc::new(Gate::default());
-    let (client, host) = controlled_pair(authority.clone(), gate.clone()).await;
+    let (client, host) =
+        controlled_pair_with_clock(authority.clone(), gate.clone(), Some(time.clock.clone())).await;
     gate.pause_after(11);
     let conn = client.conn.clone();
     let receipt = tokio::spawn(async move { conn.call(METHOD, vec![], 1000).await });
-    gate.blocked.notified().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_fixture_signal(&gate.blocked, "receipt writer did not block").await;
+    time.advance_watchdog_reads(&authority, &host, 2).await;
+    assert!(
+        !receipt.is_finished(),
+        "partial receipt completed before release"
+    );
     gate.release();
+    wait_for_fixture_state(|| receipt.is_finished(), "receipt did not resume").await;
     assert_eq!(receipt.await.unwrap().unwrap(), b"retired");
-    closed(&host).await;
+    wait_for_fixture_state(|| host.is_closed(), "host did not retire").await;
+    assert_eq!(authority.commits.load(Ordering::SeqCst), 1);
     client.close().await;
     host.close().await;
+    time.finish().await;
 }
 
 /// Custom record adapters refuse terminal policy before any handler effects.
