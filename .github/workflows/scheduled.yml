@@ -71,11 +71,11 @@ jobs:
         run: |
           cargo test --locked -p syntra-ffi --no-default-features --features production
           cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-          python3 crates/syntra-ffi/tests/build_contract.py
+          python3 rust/bridge/ffi/tests/build_contract.py
       - name: WASM baseline (core, runtime and record-protection kernel)
         run: cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
       - name: Native feature entry points, nonzero regression execution and WASM rejection
-        run: python3 crates/syntra-net/tests/target_contract.py
+        run: python3 rust/net/tests/target_contract.py
 
   compat-macos:
     name: native compat (macOS)
@@ -159,8 +159,10 @@ jobs:
       - name: cargo-audit full
         run: |
           cargo audit --deny warnings
-          cargo audit --deny warnings --file fuzz/Cargo.lock
-          cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories licenses sources
+          cargo audit --deny warnings --file rust/core/fuzz/Cargo.lock
+          cargo audit --deny warnings --file rust/runtime/fuzz/Cargo.lock
+          cargo deny --manifest-path rust/core/fuzz/Cargo.toml --locked check advisories licenses sources
+          cargo deny --manifest-path rust/runtime/fuzz/Cargo.toml --locked check advisories licenses sources
       - name: Optional native carrier, enrollment and file-store policy
         run: cargo deny --locked --features syntra-net/http,syntra-net/managed,syntra-net/proxy,syntra-net/tls-rustls,syntra-net/native-enrollment,syntra-runtime/file-store check advisories licenses sources
       - name: Portable WASM dependency policy

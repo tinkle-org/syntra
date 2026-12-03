@@ -1,0 +1,24 @@
+[package]
+name = "syntra-runtime-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+syntra-core = { path = "../../core", default-features = false }
+syntra-runtime = { path = "..", default-features = false }
+
+[[bin]]
+name = "recovery"
+path = "fuzz_targets/recovery.rs"
+test = false
+doc = false
+bench = false

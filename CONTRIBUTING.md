@@ -1,4 +1,4 @@
-# Contributing to Syntra Rust
+# Contributing to Syntra
 
 Run commands from the repository root. **Rust 1.89.0 is the toolchain**;
 the crate MSRV floor of **1.89** is an API/build compatibility constraint,
@@ -76,11 +76,11 @@ python3 -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
 cargo clippy --locked --workspace --all-targets -- --no-deps
 cargo test --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-python3 crates/syntra-ffi/tests/build_contract.py
+python3 rust/bridge/ffi/tests/build_contract.py
 cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
 cargo check --locked -p syntra-core --no-default-features --features http-candidate --lib --target wasm32-unknown-unknown
-python3 crates/syntra-net/tests/target_contract.py
-sh crates/syntra-core/tests/run-kernel-browser.sh
+python3 rust/net/tests/target_contract.py
+sh rust/core/tests/run-kernel-browser.sh
 git diff --check
 ```
 
@@ -144,14 +144,15 @@ findings. See [the security policy](.github/SECURITY.md) for private vulnerabili
 
 Fuzz and negative tests:
 
-The isolated [parser checks](fuzz/README.md) use cargo-fuzz with AddressSanitizer.
+The isolated [parser checks](rust/core/fuzz/README.md) use cargo-fuzz with AddressSanitizer.
 The frame target compares structurally admitted raw requests and generated legal
 requests with Prost. PRs and `main` cap inputs at 4 KiB and run for 60 seconds
 per target. Scheduled runs use 900 seconds per target; `--large-frame` raises
 only the frame input cap to 1 MiB + 1 byte. See the
-[failure replay instructions](fuzz/README.md#retain-and-replay-a-failure)
+[failure replay instructions](rust/core/fuzz/README.md#retain-and-replay-a-failure)
 for the one-day synthetic artifact and local `--failure-dir` usage. CI also checks
-`fuzz/Cargo.lock` against RustSec and the workspace dependency policy.
+both parser workspace locks (`rust/core/fuzz/Cargo.lock` and
+`rust/runtime/fuzz/Cargo.lock`) against RustSec and the workspace dependency policy.
 
 For request decoder changes, run `cargo test --locked -p syntra-core --test phase2_wire`
 for deterministic parity, varint, and envelope-size cases. Run `codec_vectors`,
@@ -160,7 +161,7 @@ tests when touching their parsers. Keep fixture inputs and expected bytes togeth
 in review; distinguish local parser checks from carrier integration tests.
 
 The exact context/prologue fixture tests cover **public encoding only**, not
-independent Noise cryptographic vectors. The separate [resolver known-answer tests](crates/syntra-core/tests/fixtures/resolver_kats/README.md)
+independent Noise cryptographic vectors. The separate [resolver known-answer tests](rust/core/tests/fixtures/resolver_kats/README.md)
 check published primitive and Noise suite vectors through Syntra's Snow resolver;
 they do not exercise Syntra's wrapped flights or assert interoperability with another SDK.
 Record the source revision and scope of each result. Same-library round trips
@@ -178,17 +179,17 @@ cancel for PRs):
 - `Scheduled` – periodic Linux/macOS/Windows validation rechecks, coverage and
   vulnerability scans (does not gate PR/main validation).
 - `Integration` – separate Docker-based connectivity checks; see
-  [crates/syntra-integration/README.md](crates/syntra-integration/README.md).
+  [the integration guide](rust/integration/README.md).
 - `Benchmarks` – same-runner Criterion comparisons for source and Cargo build-input changes on `main`,
   covering frame round trips and protected records; see [BENCHMARKS.md](BENCHMARKS.md).
 - `CodeQL` – Rust and Actions analysis. After the initial scan, administrators
   should require CodeQL results on `main` with security severity **High or higher**.
   An uploaded scan alone does not block findings. Enable repository secret scanning
   and push protection in GitHub settings; never allowlist a whole fixture directory.
-- `Release-plz` – validated release PRs, per-package `syntra-<crate>-vX.Y.Z`
-  tags and gated Cargo publishing for eligible packages. Packages marked
-  `publish = false` are excluded. See
-  [release-plz.toml](release-plz.toml) and the workflow's credential gates.
+- `Release` – one release-plz PR and gated publication for the Rust crates and
+  Go module. See [reports and releases](#reports-and-releases).
+- `Go SDK` – Linux native builds and consumer checks, reused by `Release` for
+  validation. It does not publish.
 
 Dependabot updates `cargo` and `github-actions` weekly; update SHAs via
 Dependabot PRs after review, never floating tags.
@@ -235,7 +236,7 @@ manifest). Preserve source provenance when updating schemas and fixtures.
 
 The `.proto` files in [`proto/syntra/v1`](proto/syntra/v1) restore this
 repository's `syntra.v1` schema from `b99f56b`, before the Bebop change in
-[#54](https://github.com/tinkle-org/syntra-rs/pull/54), with local corrections
+[#54](https://github.com/tinkle-org/syntra/pull/54), with local corrections
 to the schema comments. The checked-in schema is the input for this
 implementation. That revision identifies the schema's
 history; it does not import an external protocol pin, test suite, or verdict.
@@ -255,7 +256,7 @@ interpret, independently of Rust naming.
 resolve locally. Use **Buf CLI 1.59.0** with [`buf.gen.yaml`](buf.gen.yaml),
 which pins `buf.build/community/neoeinstein-prost:v0.4.0`, **revision 1**.
 The Cargo runtime dependency is `prost = "=0.14.6"`. Normal builds
-read [`syntra.v1.rs`](crates/syntra-core/src/generated/syntra.v1.rs) directly.
+read [`syntra.v1.rs`](rust/core/src/generated/syntra.v1.rs) directly.
 Do not hand-edit it. From the repository root, with `buf` on `PATH` and access
 to `buf.build` for remote generation:
 
@@ -304,149 +305,168 @@ with the setup and timing boundary described in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Reports and releases
 
-Open ordinary Rust implementation issues and pull requests in
-[`tinkle-org/syntra-rs`](https://github.com/tinkle-org/syntra-rs). Cargo packages
-use the per-package release process in [release-plz.toml](release-plz.toml).
-Release-plz manages per-package changelogs when preparing releases.
+Open issues and pull requests in [`tinkle-org/syntra`](https://github.com/tinkle-org/syntra).
+The [Release workflow](.github/workflows/release.yml)
+uses the existing release-plz bot and release PR for both the Rust crates and
+the [Go module](#go-module-releases). The only release version comes from
+`[workspace.package].version` in [`Cargo.toml`](Cargo.toml). There is no separate
+Go Release Please PR or `go-sdk-source-vX.Y.Z` tag, and no new publishers.
+
+### Prepare and review the release PR
 
 Make implementation and workflow changes on feature branches, never by pushing
-directly to `main`. Open a pull request and wait for its current revision's CI
-and Integration checks to pass before squash-merging. The same check requirement
-applies to the generated release PR, including approving its workflow runs.
+directly to `main`. Require CI and Integration to pass on the current PR revision
+before squash-merging, including on the generated release PR.
 
-On pushes to `main`, Release-plz opens or updates a release PR. The same job
-then updates `fuzz/Cargo.lock` on the generated branch: the standalone parser
-workspace depends on the local core and runtime crates, but Release-plz only
-updates the root workspace lockfile. Review and run checks on the final PR head.
+On pushes to canonical `main`, release-plz uses changes to packaged crates to
+open or update the release PR and manage crate changelogs. Do not assume changes
+only to Go files will trigger a PR. Batch Go-only work with the next packaged
+crate change, or include an appropriate documentation update in the packaged
+`syntra-ffi` docs when the change affects Go consumers.
 
-Ordinary pushes to `main` run validation but skip publication. The Cargo publisher
-requires successful validation and checks out the release-PR squash SHA verified
-by the [source check below](#go-module-releases). Release-plz keeps `release_always = false`.
-The release job publishes Cargo packages, creates immutable per-package tags, and
-creates matching GitHub Releases with changelog notes. `git_release_type = "auto"`
-marks `1.0.0-rc.x` releases as prereleases. Keep GitHub Releases and crates.io
-versions aligned through this one job rather than creating a second release
-workflow.
+The PR job refreshes and verifies both standalone parser workspace lockfiles
+against the local crate versions. If either changes, the job writes both in
+one signed bot commit; release-plz itself updates only the root lockfile. Review
+the shared version, dependency versions, lockfiles, and changelogs, including
+reported API breaks. The Go module path accepts canonical v0/v1 SemVer, including
+prereleases, without build metadata.
 
-Before merging an RC release PR, check its version and changelogs, including any
-reported API breaks. Keep the `-rc.N` suffix until a stable release is intended;
-do not create tags or GitHub Releases manually. Require CI and Integration to
-pass on the current release PR revision, not only on its base branch. Generated
-PR checks can require approval under GitHub's Actions policy. Approve the runs
-after reviewing the diff; if no runs were created with the built-in token,
-close and reopen the PR as a maintainer to trigger them.
+Keep the `-rc.N` suffix until a stable release is intended. The existing workspace
+version, `1.0.0-rc.8`, cannot be republished: the public Go proxy still serves the
+old module contents even if a Git tag is absent. The next intended shared version
+is `1.0.0-rc.9`, not `1.0.0-rc.1`.
 
-Both Release-plz jobs use only GitHub's built-in `GITHUB_TOKEN` for GitHub access.
+Keep the same-repository `release-plz-*` PR from `github-actions[bot]` up to date.
+A human with repository write or admin permission must give effective pre-merge
+approval **of the final signed bot tip**. Approving an Actions run does not
+count as PR approval. If the built-in token did not trigger checks, close and
+reopen the PR as a maintainer; approve any generated workflow runs after reviewing
+the diff.
+
+Use GitHub's signed squash merge, retaining ` (#PR-number)` at the end of the
+subject. The squash must have the exact reviewed tree and be on `main`'s
+first-parent history. Publication starts only from that squash's push to
+`tinkle-org/syntra` `main` or a verified retry of the same SHA. Ordinary pushes
+run validation but do not publish. Serialize release-PR updates only; a
+workflow-wide concurrency group can replace a queued release merge run.
+
+### Validate and publish
+
+Both Rust and Go validation must pass before either publisher runs.
+
+1. **Validate the Rust source.** Run the locked default and workspace tests,
+   explicit feature and dependency isolation checks, FFI and WASM contracts,
+   production ABI export checks, generated-source and protocol-fixture checks,
+   and dependency security checks on the verified squash. Rust validation uses
+   1.89.0; release-plz tooling uses stable Rust. Prepublication crate validation
+   uses `cargo package --locked -p <crate> --list` to check contents without
+   generating archive lockfiles that require the new dependencies on crates.io.
+   This does not prove packaged compilation.
+2. **Test the Go package before publication.** The [Go SDK workflow](.github/workflows/go-sdk.yml)
+   checks generation, notices, native builds, race and cgo checks, offline
+   module and vendor builds, and Rust/Go interoperability. The
+   [packager](scripts/go_release.py) checks the tested Linux `amd64` and `arm64`
+   artifacts against the run's digests and the module headers against
+   `rust/bridge/ffi/include/`. The reproducible packaging child adds only those
+   archives and `release-provenance.json` under `go/internal/ffi/`. Both native
+   runners must resolve the same child through local Git and pass acceptance
+   tests against its downloaded and vendored module. This does not test public
+   Go proxy propagation.
+3. **Publish crates and their compatibility tags first.** Release-plz publishes
+   eligible crates in dependency order (`syntra-core`, `syntra-runtime`,
+   `syntra-net`, then `syntra-ffi`) and keeps their immutable
+   `syntra-<crate>-vX.Y.Z` tags on the source squash. The public set comes from
+   package metadata; `syntra-integration` remains `publish = false`. Keep
+   `release_always = false` in [`release-plz.toml`](release-plz.toml). Cargo
+   publish uses default features on a clean tree with verification enabled:
+   no `--allow-dirty`, `--no-verify`, or `--all-features`. The `syntra-ffi`
+   crate's default build exports no C ABI; publication does not enable
+   `production` or `test-fixture`.
+4. **Publish the Go tag and the source release.** After verifying all four
+   crates are available and their tags point at the signed squash, the workflow
+   pushes `go/vX.Y.Z` on the tested packaging child off `main` and `vX.Y.Z` on the
+   squash. It then creates one GitHub Release on the source tag, marked as a
+   prerelease for RCs. The Go install resolves `go/vX.Y.Z`, not the source tag.
+
+### Credentials and rulesets
+
+Release jobs use only GitHub's built-in `GITHUB_TOKEN` for GitHub access.
 `RELEASE_PLZ_TOKEN` must never exist as a repository, organization, or environment
 secret available to this repository, and must never be referenced as a credential
-in its workflows. Do not add a PAT to bypass generated-PR workflow approval;
-maintainers approve or retrigger the checks as described above. Cargo publication
-uses the separate crates.io API token in the `CARGO_REGISTRY_TOKEN` Actions secret,
-exposed only to the gated publication step, never to PR preparation or validation.
-This is not a GitHub PAT. See the
-[Release-plz token guidance](https://release-plz.dev/docs/github/token).
+in its workflows. Do not add a PAT to bypass generated-PR workflow approval.
+`CARGO_REGISTRY_TOKEN` is a separate crates.io API token exposed only to the gated
+Cargo publication step, never to PR preparation, validation, or Go publication.
+See the [Release-plz token guidance](https://release-plz.dev/docs/github/token).
 
-Prepublication package validation lists contents without generating archive
-lockfiles that would require the new dependency versions to exist on crates.io
-already. It does not prove packaged compilation. Release-plz keeps Cargo's
-publication verification enabled and publishes in dependency order: core, then
-runtime, then its dependents net and FFI. Net and FFI do not depend on each other.
-Only `syntra-integration` remains non-publishable: it is a fixture peer and test suite,
-not a downstream library. The public set is derived from package metadata; no
-separate net publishing workflow or hard-coded package list is needed.
+Keep the `main` branch ruleset and protect the `v*`, `go/v*`, and
+`syntra-*-v*` tag namespaces: restrict creation to authorized release automation
+and forbid updates and deletion. These protections require GitHub repository
+configuration. The `crates-io-publish` Actions environment must retain its
+required reviewers and deployment branch restrictions; a workflow reference
+alone does not configure them.
 
-`crates-io-publish` is the GitHub Actions environment used by the job,
-not a package registry or an alternative to the repository's Releases page.
-Configure its required reviewers and deployment branch restrictions in GitHub;
-the workflow's environment reference does not create those protections.
-The crates.io token must belong to an account authorized to publish these crates
-and permit publishing updates for core, runtime, net, and FFI. Restrict its crate scope
-and lifetime; rotate it before expiry. No OIDC permission or trusted-publisher
-configuration is required in this token-based workflow. Never log the token or
-put its value in a command, file, PR, or commit. See the
+Use an authorized crates.io token scoped to updates for core, runtime, net,
+and FFI. Keep its lifetime short and rotate it before expiry. No OIDC permission
+or trusted-publisher configuration is required. Never log the token or put it
+in a command, file, PR, or commit. See the
 [Release-plz quickstart](https://release-plz.dev/docs/github/quickstart) and
 [release command](https://release-plz.dev/docs/usage/release).
 
-After merging, monitor the Release-plz run for that merge commit and verify that
-each eligible crate version, immutable tag, and GitHub prerelease agree. For a
-transient runner, registry, or credential failure, resolve the external cause
-and rerun the failed merge run after reviewing its revision. A rerun uses the
-original source and workflow; it cannot pick up a later source fix. After a
-reviewed workflow-only fix, use the Release-plz workflow's manual Run workflow
-action on `main`, with `release_commit` set to the full lowercase SHA of the
-original release-PR squash merge. The target must contain the Protobuf schema,
-Buf configuration, and local generation and evidence scripts required by the
-[release workflow](.github/workflows/release-plz.yml). This retry verifies that the commit is on
-`main` and belongs to a merged release-plz PR, reruns all validation on that exact
-commit, then publishes from the same revision with the current workflow. It
-does not prepare another release PR or bypass `release_always = false`.
-For implementation fixes, prepare a new release PR for the corrected revision,
-accounting for any package versions already published.
-After a partial publication, inspect every crate version, tag, and GitHub Release
-before retrying: an already-published package can be skipped rather than having
-missing GitHub metadata repaired automatically.
-Never move existing tags or try to overwrite a published version. There is
-deliberately no workflow-wide concurrency group that could replace a queued
-merge run; only release-PR updates are serialized.
+### Verify and retry
+
+Monitor `Release` for the squash SHA and verify each crate version, all tag
+targets, the Go provenance, and the canonical GitHub Release. Check that a fresh
+consumer can fetch the module at the shared version. Publication is not atomic
+across crates.io, GitHub, and the public Go proxy.
+
+After partial success, inspect what actually landed before retrying: an already
+published crate can be skipped without its missing tag being repaired
+automatically. If the Go tag already exists, retries must reproduce the tagged
+child, including the builder provenance. Prefer rerunning the original failed
+job rather than changing the builder in a retry. Stop on conflicting bytes,
+provenance, tag targets, or Release metadata. Never move existing tags, create
+tags or Releases by hand, or try to overwrite a published version.
+
+For a transient failure, resolve the cause and rerun the failed merge run if its
+artifacts are still available. A rerun uses the original source and workflow.
+Otherwise, or after a reviewed workflow-only fix, dispatch **Release** on `main`
+with `release_commit` set to the full lowercase 40-character SHA of the original,
+approved release-PR squash, not the bot tip, packaging child, or latest `main`.
+The retry repeats the source and approval checks and validates the same revision
+with the current workflow; it does not prepare another release PR. The target
+must contain the Protobuf schema, Buf configuration, local generation and
+evidence scripts, and Go build inputs needed by validation. For an implementation
+fix, prepare a new release PR, accounting for versions already published.
+
+Run the release regression suite from the repository root:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_*release*.py'
+```
 
 ### Go module releases
 
-Edit the [Rust bridge](crates/syntra-ffi/src/) for native behavior, the
-[C headers](crates/syntra-ffi/include/) for the ABI, and the
-[binding generator](crates/syntra-ffi/bindgen/) for the Go API. The generator
-copies the [Go guide](crates/syntra-ffi/bindgen/README.go.md) as the module README,
-along with the root `LICENSE` and the reviewed `crates/syntra-ffi/bindgen/NOTICE`.
+Edit the [Rust bridge](rust/bridge/ffi/src/) for native behavior, the
+[C headers](rust/bridge/ffi/include/) for the ABI, and the
+[binding generator](rust/bridge/go/) for the Go API. The generator
+copies the [Go guide](rust/bridge/go/README.go.md) as the module README,
+along with the root `LICENSE` and the reviewed `rust/bridge/go/NOTICE`.
 For notice changes, use the pinned builder toolchain and `python3 scripts/go-notices.py --write` first.
 
-`gen/go/` is tracked generated source; do not hand-edit it or commit native archives there.
-After changing the inputs, run these commands from the repository root, before building archives:
+Root [`go/`](go/) is tracked generated source; do not hand-edit it or commit native archives there.
+Run from the repository root before building archives:
 
 ```sh
-python3 scripts/generate-go.py --write  # Refresh gen/go/ from the source inputs.
+python3 scripts/generate-go.py --write  # Refresh go/ from the source inputs.
 python3 scripts/generate-go.py --check  # Compare filenames and bytes against fresh output.
 ```
 
-The [Go SDK checkout instructions](crates/syntra-ffi/bindgen/README.go.md#test-a-checkout)
-cover branch builds and consumer tests. Keep the public acceptance tests, echo
-example, and interop fixture in the [separate test module](crates/syntra-ffi/tests/go-consumer):
-only that module uses a local `replace` to resolve `github.com/tinkle-org/syntra/go`
-to `gen/go/`. Ordinary pushes and PR builds do not publish the Go
-module. The [Release-plz workflow](.github/workflows/release-plz.yml) publishes
-it in three steps:
+The [checkout instructions](rust/bridge/go/README.go.md#test-a-checkout) cover building
+the matching native archive. The [Go integration test module](rust/bridge/go/tests/) contains
+public API tests, the echo example, the standalone two-peer gateway, and interop
+fixtures; these do not ship in `go/`. Qualify each affected path against the exact
+revision. A local replacement or a same-SDK round trip does not test a published
+module, an older peer, or a consuming application's authorization and recovery policy.
 
-1. **Identify the source.** Use GitHub's signed squash merge of the same-repository,
-   bot-authored `release-plz-*` PR into canonical `main`. Leave the signed bot tip
-   intact and keep the PR number at the end of the squash subject (e.g. ` (#52)`).
-   This verifies the merge, not independent approval. A verified retry from before
-   the Go SDK's `go.mod` was first added to `main` is Rust-only. From that addition on,
-   a Go tag requires `workspace.package.version` in the squash's `Cargo.toml` to
-   differ from its parent's value, even for the first Go release. A net-only PR
-   with the same version skips Go. No prior Go tag is required. Use canonical
-   v0/v1 SemVer, including prereleases, without build metadata.
-2. **Package and test.** [The packager](scripts/go_release.py) checks the Actions
-   digests of this run's two tested native artifacts. In a child commit of the verified
-   source, it copies the tracked `gen/go/` tree to the repository-root `go/`,
-   checks the four production headers against `crates/syntra-ffi/include/`, and adds
-   both Linux static archives and `release-provenance.json` under `go/internal/ffi/`.
-   This packaging commit does not land on `main`.
-   Both native runners must resolve its candidate tag from local Git into clean
-   Go caches, compare the module with the tagged tree, and run the external
-   acceptance tests against the download and its vendor copy on Go 1.23.12 / glibc 2.36.
-3. **Publish.** Only after both runners verify the same commit and the gated
-   Cargo release job succeeds does the workflow publish the lightweight
-   `go/vX.Y.Z` Git tag and matching GitHub Release. On retry the Git ref, not the
-   Release's `target_commitish` field, determines the tagged commit. Protect `go/v*` against updates
-   and deletion. The install tests do not check public proxy propagation.
-
-For a transient failure, rerun the failed jobs while the original run's unique
-artifacts are available. Otherwise dispatch **Release-plz** on `main` with
-`release_commit` set to the original release-PR squash's full lowercase SHA,
-subject to the retry requirements above. A retry can create a missing Release
-for an identical tag. If the rebuilt bytes, provenance, tag target, or existing
-Release metadata conflict, stop and inspect; never move a tag or overwrite a release.
-
-Run the packaging regression tests from the repository root:
-
-```sh
-python3 -B -m unittest discover -s scripts/tests -p 'test_go_release.py'
-```
+For publication, follow [validate and publish](#validate-and-publish). For
+installation from the published module, use the [README command](README.md#syntra).

@@ -1,4 +1,4 @@
-"""The generated SDK must be rebuildable even when there is no gen/go/ to consult."""
+"""The generated SDK must be rebuildable even when there is no go/ to consult."""
 
 from pathlib import Path
 import shutil
@@ -24,7 +24,7 @@ class GenerateGoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             for name in ('LICENSE', 'scripts/generate-go.py', 'proto/syntra/v1/errors.proto',
-                         'crates/syntra-ffi/bindgen', 'crates/syntra-ffi/include'):
+                         'rust/bridge/go', 'rust/bridge/ffi/include'):
                 dest = repo / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if (ROOT / name).is_dir():
@@ -33,8 +33,8 @@ class GenerateGoTests(unittest.TestCase):
                     shutil.copyfile(ROOT / name, dest)
             cmd = [sys.executable, str(repo / 'scripts/generate-go.py')]
             subprocess.run([*cmd, '--write'], cwd=repo, check=True, capture_output=True)
-            sdk = repo / 'gen/go'
-            checkout = ROOT / 'gen/go'
+            sdk = repo / 'go'
+            checkout = ROOT / 'go'
             generated = relative_files(sdk)
             self.assertEqual(generated, relative_files(checkout) - ARTIFACTS)
             for name in sorted(generated):

@@ -6,16 +6,16 @@ arch=$(dpkg --print-architecture)
 case "$arch" in amd64|arm64) ;; *) echo "Unsupported Debian architecture: $arch" >&2; exit 1 ;; esac
 test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
 
-dest=gen/go/internal/ffi
+dest=go/internal/ffi
 # Never repair the generated SDK while testing it.
 for header in syntra_{go,managed,production,recovery}.h; do
-    cmp "crates/syntra-ffi/include/$header" "$dest/$header"
+    cmp "rust/bridge/ffi/include/$header" "$dest/$header"
 done
 
 # The distributed staticlib uses the patched compiler, not the workspace MSRV.
 export RUSTUP_TOOLCHAIN=1.100.1
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/tmp/syntra-go-target}
-cargo build --locked --release --lib -p syntra-ffi --no-default-features --features go-tcp
+cargo build --locked --release --lib -p syntra-ffi --no-default-features --features go-wss
 
 name=libsyntra_linux_${arch}.a
 out="$CARGO_TARGET_DIR/release/$name"
