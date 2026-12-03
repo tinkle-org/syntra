@@ -45,19 +45,6 @@ class BenchmarkTests(unittest.TestCase):
                     bench.compare(Path("old"), Path("old"), Path("out"))
                 self.assertEqual(m.call_count, len(results))
 
-    def test_measure_uses_each_checkouts_core_directory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            old, new = Path(tmp, "old"), Path(tmp, "new")
-            old_core, new_core = old / "crates/syntra-core", new / "rust/core"
-            for core in (old_core, new_core):
-                core.mkdir(parents=True)
-                (core / "Cargo.toml").touch()
-            binaries = self.binaries()
-            with patch.object(bench.subprocess, "run") as run, patch.object(bench, "suspects"):
-                bench.measure((old, binaries), (new, binaries), Path(tmp, "samples"))
-            self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list],
-                             [old_core] * len(binaries) + [new_core] * len(binaries))
-
     def test_only_changed_executables_can_confirm_a_regression(self):
         record = "connection/record_warm/1024"
         frame = "frame/roundtrip_request/0"

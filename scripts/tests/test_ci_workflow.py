@@ -34,8 +34,6 @@ class CiWorkflowTests(unittest.TestCase):
             (ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
         cls.scheduled = yaml.load(
             (ROOT / ".github/workflows/scheduled.yml").read_text(), Loader=yaml.BaseLoader)
-        cls.windows = yaml.load(
-            (ROOT / ".github/workflows/native-windows.yml").read_text(), Loader=yaml.BaseLoader)
         cls.steps = cls.workflow["jobs"]["rust"]["steps"]
 
     def test_pr_and_main_run_the_same_required_native_checks(self):
@@ -55,7 +53,7 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if", workspace)
                 self.assertNotIn("continue-on-error", workspace)
         contract, = [step for step in self.steps
-                     if step.get("run") == "python3 rust/net/tests/target_contract.py"]
+                     if step.get("run") == "python3 crates/syntra-net/tests/target_contract.py"]
         self.assertNotIn("if", contract)
         self.assertNotIn("continue-on-error", contract)
 
@@ -73,7 +71,7 @@ class CiWorkflowTests(unittest.TestCase):
         template = yaml.safe_load((ROOT / 'buf.gen.yaml').read_text())
         self.assertEqual(template['plugins'], [{
             'remote': 'buf.build/community/neoeinstein-prost:v0.4.0', 'revision': 1,
-            'out': 'rust/core/src/generated',
+            'out': 'crates/syntra-core/src/generated',
         }])
 
     def test_buf_checks_compare_candidate_to_immutable_event_base(self):
@@ -112,28 +110,21 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(bench["on"]), {"push"})
         self.assertEqual(bench["on"]["push"]["branches"], ["main"])
         self.assertEqual(set(bench["on"]["push"]["paths"]), {
-            "rust/**/src/**/*.rs",
-            "rust/bridge/ffi/src/**/*.rs",
-            "rust/**/benches/**/*.rs",
-            "rust/bridge/ffi/benches/**/*.rs",
+            "crates/**/src/**/*.rs",
+            "crates/**/benches/**/*.rs",
             "proto/**/*.proto",
             "buf*.yaml",
-            "rust/core/tests/bench_allocations.rs",
+            "crates/syntra-core/tests/bench_allocations.rs",
             "scripts/benchmark_baseline.py",
-            "rust/**/build.rs",
-            "rust/bridge/ffi/build.rs",
+            "crates/**/build.rs",
             "Cargo.toml",
             "Cargo.lock",
-            "rust/**/Cargo.toml",
-            "rust/bridge/ffi/Cargo.toml",
-            "rust/**/Cargo.lock",
-            "rust/bridge/ffi/Cargo.lock",
+            "crates/**/Cargo.toml",
+            "crates/**/Cargo.lock",
             ".cargo/config",
             ".cargo/config.toml",
             "rust-toolchain.toml",
-            "!rust/*/fuzz/**",
         })
-        self.assertEqual(bench["on"]["push"]["paths"][-1], "!rust/*/fuzz/**")
         job = bench["jobs"]["benches"]
         self.assertEqual(job["runs-on"], "blacksmith-4vcpu-ubuntu-2404-arm")
         no_previous_tip = "0" * 40
@@ -144,31 +135,12 @@ class CiWorkflowTests(unittest.TestCase):
     def test_parser_failure_upload_is_short_lived_and_allowlisted(self):
         workflow = yaml.load((ROOT / '.github/workflows/parser-checks.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
-        steps = workflow['jobs']['parsers']['steps']
-        checks, = [s for s in steps if s.get('id') == 'checks']
-        self.assertNotIn('if', checks)
-        self.assertNotIn('continue-on-error', checks)
-        self.assertIn('python3 scripts/check-fuzz.py "$PARSER_SECONDS" "${args[@]}" --failure-dir "$RUNNER_TEMP/parser-failure"',
-                      checks['run'].splitlines())
-        upload, = [s for s in steps if 'upload-artifact' in s.get('uses', '')]
-        self.assertLess(steps.index(checks), steps.index(upload))
+        upload, = [s for s in workflow['jobs']['parsers']['steps'] if 'upload-artifact' in s.get('uses', '')]
         self.assertEqual(upload['if'], "failure() && steps.checks.outcome == 'failure' && steps.checks.outputs.replay == 'true'")
         self.assertEqual(upload['with']['retention-days'], '1')
         self.assertEqual(upload['with']['path'].splitlines(), [
             '${{ runner.temp }}/parser-failure/input.bin', '${{ runner.temp }}/parser-failure/replay.txt',
         ])
-
-    def test_both_parser_workspaces_are_audited_and_updated(self):
-        workspaces = ['rust/core/fuzz', 'rust/runtime/fuzz']
-        for workflow, job in ((self.workflow, 'security'), (self.scheduled, 'vuln-extended')):
-            commands = '\n'.join(step.get('run', '') for step in workflow['jobs'][job]['steps'])
-            for workspace in workspaces:
-                self.assertIn(f'cargo audit --deny warnings --file {workspace}/Cargo.lock', commands.splitlines())
-                self.assertIn(f'cargo deny --manifest-path {workspace}/Cargo.toml --locked check advisories licenses sources',
-                              commands.splitlines())
-        dependabot = yaml.safe_load((ROOT / '.github/dependabot.yml').read_text())
-        cargo, = [update for update in dependabot['updates'] if update['package-ecosystem'] == 'cargo']
-        self.assertCountEqual(cargo['directories'], ['/', *('/' + path for path in workspaces)])
 
     def test_codeql_cancels_stale_scans_without_cross_event_cancellation(self):
         codeql = yaml.load((ROOT / ".github/workflows/codeql.yml").read_text(), Loader=yaml.BaseLoader)
@@ -200,9 +172,16 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_native_commands_are_identical_ordered_and_individually_blocking(self):
         """Require identical ordered native commands with no optional jobs or steps."""
+        windows_path = ".github/workflows/native-windows.yml"
+        self.assertEqual(self.workflow["jobs"]["native-windows"], {"uses": f"./{windows_path}"})
+        windows = yaml.load((ROOT / windows_path).read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(windows["on"], "workflow_call")
+        self.assertEqual(windows["permissions"], {"contents": "read"})
+        self.assertEqual(windows["jobs"]["windows"]["defaults"]["run"]["shell"], "pwsh")
         for workflow, job_id in ((self.workflow, "native-macos"),
+                                 (windows, "windows"),
                                  (self.scheduled, "compat-macos"),
-                                 (self.windows, "windows")):
+                                 (self.scheduled, "compat-windows")):
             with self.subTest(job=job_id):
                 job = workflow["jobs"][job_id]
                 self.assertNotIn("if", job)
@@ -216,16 +195,8 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in runs:
                     self.assertTrue(step["name"])
                     self.assertEqual(len(step["run"].strip().splitlines()), 1)
-
-    def test_windows_suite_is_shared_by_pr_and_scheduled_validation(self):
-        call = {"uses": "./.github/workflows/native-windows.yml"}
-        self.assertEqual(self.workflow["jobs"]["native-windows"], call)
-        self.assertEqual(self.scheduled["jobs"]["compat-windows"], call)
-        self.assertEqual(self.windows["on"], "workflow_call")
-        self.assertEqual(self.windows["permissions"], {"contents": "read"})
-        job = self.windows["jobs"]["windows"]
-        self.assertEqual(job["runs-on"], "windows-2022")
-        self.assertEqual(job["defaults"]["run"]["shell"], "pwsh")
+                    if job_id == "compat-windows":
+                        self.assertEqual(step["shell"], "pwsh")
 
     def test_macos_ci_job_uses_pinned_actions_and_minimal_permissions(self):
         """Check the macOS runner, timeout, permissions, and pinned actions and toolchain."""
@@ -244,8 +215,7 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_workflow_toolchains_and_cache_keys_are_migrated(self):
         """Require the migrated toolchain and cache keys in both workflows."""
-        for name, workflow in (("ci", self.workflow), ("scheduled", self.scheduled),
-                               ("native-windows", self.windows)):
+        for name, workflow in (("ci", self.workflow), ("scheduled", self.scheduled)):
             with self.subTest(workflow=name):
                 self.assertNotIn("1.88", (ROOT / f".github/workflows/{name}.yml").read_text())
                 self.assertEqual(workflow["env"]["RUSTUP_TOOLCHAIN"], "1.89.0")
@@ -283,12 +253,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
             "clippy", "rust", "native-macos", "native-windows", "generated-rust", "manifest-cases",
-            "package", "security", "parser-checks", "actionlint", "dependency-review", "go-sdk",
+            "package", "security", "parser-checks", "actionlint", "dependency-review",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        self.assertEqual(self.workflow['jobs']['go-sdk']['uses'], './.github/workflows/go-sdk.yml')
-        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security", "go-sdk"):
+        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}

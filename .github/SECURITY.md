@@ -1,11 +1,8 @@
 # Security policy
 
-Report vulnerabilities privately to the `tinkle-org/syntra` maintainers.
-Use [GitHub private vulnerability reporting](https://github.com/tinkle-org/syntra/security/advisories/new)
-when available. If GitHub does not offer a private reporting form, contact a
-maintainer privately before sharing details; do not open a public issue.
-Identify the affected Rust crate or the `github.com/tinkle-org/syntra/go`
-module, the version or commit, and a minimal reproduction without credentials
+Use [GitHub private vulnerability reporting for syntra-rs](https://github.com/tinkle-org/syntra-rs/security/advisories/new)
+instead of a public issue. Identify `tinkle-org/syntra-rs`, the affected
+crate and commit, and include a minimal reproduction without credentials
 or private data.
 
 For a wire-format issue, identify the encoding as well as the version: the

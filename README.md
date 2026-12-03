@@ -1,4 +1,4 @@
-# Syntra
+# Syntra Rust
 
 Embeddable Rust implementation of Syntra 1.0 with an integral Noise-based
 encryption layer, bounded message codecs, client/host runtimes, negotiated
@@ -9,29 +9,20 @@ The `syntra_core::secure_channel` module owns cryptographic state, separate from
 runtime scheduling and socket policy. Encryption is integral to the protocol. See
 [CONNECTION.md](CONNECTION.md) for current architecture and embedding boundaries.
 
-For Go client and listener APIs, see the [Go SDK guide](rust/bridge/go/README.go.md).
-The [generator](rust/bridge/go/) produces the repository-root [`go/`](go/) module
-against the [native bridge](rust/bridge/ffi/). Source checkouts do not ship native
-archives. From a consuming module, run `go get github.com/tinkle-org/syntra/go@vX.Y.Z`
-with a published version. Go resolves the `go/vX.Y.Z` tag on the packaging child,
-which includes the archives and provenance. For unified releases, the canonical
-`vX.Y.Z` tag and its GitHub Release point to the archive-free source squash on
-`main`, not the Go package. See [reports and releases](CONTRIBUTING.md#reports-and-releases).
-
 The implementation is experimental and distributed as release-candidate crates.
 No formal conformance or independent security-review verdict is claimed.
-Syntra owns its wire contract. The historical Protobuf schema from this
+`syntra-rs` owns its wire contract. The historical Protobuf schema from this
 repository's `b99f56b` revision is in [`proto/syntra/v1`](proto/syntra/v1).
 `syntra_core::proto` exposes its prost types, including `Frame`, `RpcRequest`,
 and `RpcResult`. The Rust implementation defines validation, session behavior,
 record protection, and carrier bindings.
 
-**Upgrading from [#54](https://github.com/tinkle-org/syntra/pull/54):** the
+**Upgrading from [#54](https://github.com/tinkle-org/syntra-rs/pull/54):** the
 Bebop and Protobuf encodings are incompatible, but both use wire version **1**.
 Coordinate the switch on clients, hosts, and any application-owned frame pumps.
 There is no format negotiation, dual decoder, or fallback for a mixed deployment.
 
-Use **Rust 1.89.0** to reproduce workspace verification. The
+Use **Rust 1.89.0** for production builds and current verification. The
 crate MSRV floor is **1.89**; it is a build compatibility constraint, not a
 security recommendation. Production binaries must be built with a
 security-patched toolchain. Current dependency pins are:
@@ -48,9 +39,7 @@ security-patched toolchain. Current dependency pins are:
 Cargo package release configuration is in [release-plz.toml](release-plz.toml).
 The public package set is `syntra-core`, `syntra-runtime`, `syntra-net` and
 `syntra-ffi`; `syntra-integration` remains unpublished test infrastructure.
-The released crates and Go module share the version from [`Cargo.toml`](Cargo.toml)
-(`[workspace.package].version`). Each crate is published separately on crates.io,
-not as a workspace bundle.
+Each package is released separately on crates.io, not as a workspace bundle.
 
 ## Default: native async workspace
 
@@ -74,24 +63,20 @@ a workspace run alone does not prove default feature isolation.
 
 | Crate | APIs / source |
 |---|---|
-| [`syntra-core`](rust/core/) | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
-| [`syntra-runtime`](rust/runtime/) | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
-| [`syntra-net`](rust/net/) | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
-| [`syntra-ffi`](rust/bridge/ffi/) | Native C ABI with explicit production and test-fixture modes; `go-tcp` and `go-wss` supply the Go bridge |
-| [`syntra-integration`](rust/integration/) | Unpublished fixture peer and Docker carrier integration tests |
+| `syntra-core` | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
+| `syntra-runtime` | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
+| `syntra-net` | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
+| `syntra-ffi` | Native C ABI with explicit production and test-fixture modes |
+| `syntra-integration` | Unpublished fixture peer and Docker carrier integration tests |
 
 For downstream native TCP use, depend on `syntra-net` with `default-features = false`
 and `features = ["tcp"]` when the application owns a Tokio runtime, or select
 `features = ["managed"]` for the library-owned runtime/reconnect lifecycle.
-See the [package README](rust/net/README.md) for the dependency declaration,
+See the [package README](crates/syntra-net/README.md) for the dependency declaration,
 security inputs, and native/WASM boundaries. Pin compatible
 RC versions together when also using core/runtime types directly.
-[Dial and call](#dial-and-call) shows the `syntra-net` connection inputs and explicit shutdown.
-
-### Go SDK capabilities
-
-See the [Go SDK guide](rust/bridge/go/README.go.md#supported-combinations) for supported
-client/listener combinations, provisioning, provider policy, and examples.
+For `syntra-ws` callers, [Dial and call](#dial-and-call) shows the `syntra-net`
+connection inputs and explicit shutdown; changing the dependency name alone is not enough.
 
 Runtime byte channels exchange serialized `Frame` values inside the embedder.
 Supplied connection drivers compose them with encrypted record framing and
@@ -224,7 +209,7 @@ The opt-in `reconnect` feature's `ReconnectingClient` owns a bounded reconnect
 loop with explicit `ReconnectConfig` and pause/network/wake controls. Its status
 receiver returns owned current-state snapshots, and calls/results are fenced by connection
 generation. `CoreReady` is not recovery readiness, and mutations are never
-automatically replayed. See [the client source contract](rust/net/src/client.rs)
+automatically replayed. See [the client source contract](crates/syntra-net/src/client.rs)
 for fresh connector inputs, retry budgets, failure classification and shutdown.
 
 Dialing has a **15-second total connection attempt budget**, including
@@ -262,10 +247,8 @@ The receiver still yields one serialized `Frame` per `Vec`; see
 [CONNECTION.md](CONNECTION.md#budgets-emission-and-lifecycle) for the handoff contract.
 
 Application payload schemas, identity systems, messenger subscriptions,
-application presence, JSON gateways, service discovery, and gRPC clients are
-outside the workspace's scope. The Go provider's
-[socket close signal](rust/bridge/go/README.go.md#socket-lifecycle-and-application-presence)
-reports transport state only. HTTP upgrade and CONNECT tunneling also serve the
+presence, JSON gateways, service discovery and gRPC clients are outside the
+workspace's scope. HTTP upgrade and CONNECT tunneling also serve the
 WebSocket/proxy paths. `proxy::HttpForwardTarget` is metadata only;
 `routes::Route::HttpForward` performs the candidate HTTP forward requests.
 UDP is deferred.
@@ -332,10 +315,10 @@ directory on a local NTFS volume. Initialize the store once before restricting
 write access to its parent: the first open must flush the parent even when the
 directory already exists. Later opens do not need parent write access.
 A digest or memory store is not durable-effect evidence.
-See [the persistence source contract](rust/runtime/src/recovery/persistence.rs)
+See [the persistence source contract](crates/syntra-runtime/src/recovery/persistence.rs)
 for ownership and storage assumptions. WASM embedders supply their own durable
 store; the native ABI has a separate
-[typed recovery-client contract](rust/bridge/ffi/include/syntra_recovery.h).
+[typed recovery-client contract](crates/syntra-ffi/include/syntra_recovery.h).
 These APIs do not make automatic mutation replay safe or establish formal conformance.
 The recovery service's `profile_version` fields version this negotiated extension;
 they do not select a different encryption protocol.
@@ -373,8 +356,8 @@ they do not select a different encryption protocol.
 - Request IDs are permanently non-reused and ordered at FIFO enqueue/emission;
   host high-water violations close without an offending-ID result. Pending
   terminal gates check the deadline first; previously selected outcomes stay
-  terminal. See the [core](rust/core/src/lib.rs) and
-  [runtime](rust/runtime/src/lib.rs) source contracts.
+  terminal. See the [core](crates/syntra-core/src/lib.rs) and
+  [runtime](crates/syntra-runtime/src/lib.rs) source contracts.
 
 ## Host-local request budgets
 
@@ -432,18 +415,17 @@ retried or replayed.
 
 The typed policy replaces the ordinary connection guard; combining it with an
 independent generic guard is refused. The runtime fences ordinary traffic and
-retires actual recovery attachments before transition on the coordinated path.
-The [Go provider gateway](rust/bridge/go/README.go.md#terminal-receipts) supports
-direct and wrapper-scoped receipts over encrypted TCP. Raw/custom record, WASM,
-the C frame-pump API, WS/WSS, and HTTP/HTTPS do not support terminal effects.
-Clients parse the ordinary `RpcResult`, with no new wire message or peer option. See
+retires actual recovery attachments before transition. Raw/custom record, WASM,
+FFI, WS/WSS, and HTTP/HTTPS paths do not support terminal effects. Existing clients
+using the Protobuf wire format parse the ordinary `RpcResult`, with no new
+wire message or peer option. See
 [API, support, tests, and evidence limits](TERMINAL_RECEIPT_DESIGN.md).
 
 ## Native FFI
 
 Default `syntra-ffi` builds export no Syntra C ABI. Select the production
 frame-pump ABI explicitly; its header is
-[`syntra_production.h`](rust/bridge/ffi/include/syntra_production.h).
+[`syntra_production.h`](crates/syntra-ffi/include/syntra_production.h).
 The `production` frame pump uses the shared Initiator/Host runtime and typed recovery client.
 It exposes a low-level plaintext frame boundary, not a complete protected Syntra
 connection. The embedding driver must supply Syntra encrypted establishment,
@@ -462,7 +444,7 @@ cargo build --locked -p syntra-ffi --no-default-features
 cargo build --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features production
 cargo test --locked -p syntra-ffi --no-default-features --features test-fixture
-python3 rust/bridge/ffi/tests/build_contract.py
+python3 crates/syntra-ffi/tests/build_contract.py
 ```
 
 `test-fixture` exports the separate blocking loopback ABI for tests only;
@@ -476,8 +458,8 @@ expected FFI WASM rejection for default, fixture, production, and managed-media 
 ```sh
 rustup target add --toolchain 1.89.0 wasm32-unknown-unknown
 cargo check --locked -p syntra-core -p syntra-runtime --target wasm32-unknown-unknown
-python3 rust/net/tests/target_contract.py
-sh rust/core/tests/run-kernel-browser.sh
+python3 crates/syntra-net/tests/target_contract.py
+sh crates/syntra-core/tests/run-kernel-browser.sh
 ```
 
 Core and runtime support portable WASM embedding. `syntra-net` exposes native
@@ -491,7 +473,7 @@ execute those tests or verify a browser carrier.
 Criterion microbenchmarks isolate framing and channel work from real
 networks; see [BENCHMARKS.md](BENCHMARKS.md) for timing boundaries and
 commands. Container tooling is documented in
-[the integration guide](rust/integration/README.md)
+[crates/syntra-integration/README.md](crates/syntra-integration/README.md)
 and is not run by root `cargo test --workspace`.
 
 Normal builds use committed Rust bindings; they do not run Buf. For schema
@@ -510,9 +492,8 @@ cargo deny --locked check advisories licenses sources
 
 CI uses Rust **1.89.0**. Root tests and benchmarks require no Docker. PR/main CI
 runs formatting, clippy, locked tests, FFI contract, WASM compile,
-generation drift and security jobs. The full native compatibility suites on
-macOS and Windows are both required.
+generation drift and security jobs, with required native validation on macOS and Windows.
 Scheduled validation periodically rechecks Linux, macOS and Windows and adds
 coverage and vulnerability scans. See [CONTRIBUTING.md](CONTRIBUTING.md),
-[the integration guide](rust/integration/README.md)
+[crates/syntra-integration/README.md](crates/syntra-integration/README.md)
 and [BENCHMARKS.md](BENCHMARKS.md).

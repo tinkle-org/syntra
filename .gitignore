@@ -1,6 +1,6 @@
-target/
-/go/internal/ffi/libsyntra_linux_*.a
+/target/
 .DS_Store
 __pycache__/
 *.pyc
 .opencode/
+/.local/share/browse/
