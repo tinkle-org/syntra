@@ -1,0 +1,106 @@
+name: UniFFI Go inputs
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    name: Locked UniFFI build (linux/${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - name: Install workspace toolchain
+        run: rustup toolchain install
+      - name: Check artifact manifest validation
+        if: matrix.arch == 'amd64'
+        run: python3 -B -m unittest discover -s scripts/uniffi-go -v
+      - name: Run UniFFI Rust tests
+        run: cargo test --locked -p syntra-ffi --no-default-features --features uniffi
+      - name: Build the static archive and generate the shared binding pair once
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "linux/$ARCH"
+          args=()
+          if [[ "$ARCH" == amd64 ]]; then
+            python3 -B scripts/uniffi-go/check.py install-generator --root "$RUNNER_TEMP/uniffi-tools"
+            args+=(--generator "$RUNNER_TEMP/uniffi-tools/bin/uniffi-bindgen-go")
+          fi
+          python3 -B scripts/uniffi-go/check.py build --out "$RUNNER_TEMP/uniffi-go" "${args[@]}"
+      # Retry all jobs so both smoke lanes consume inputs from the same attempt.
+      - name: Stage native smoke input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uniffi-go-smoke-native-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uniffi-go/native/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Stage raw Go bindings (not an SDK)
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: uniffi-go-smoke-bindings-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uniffi-go/bindings/
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    name: Static Go TCP smoke (linux/${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.23.12'
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uniffi-go-smoke-bindings-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uniffi-go/bindings
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: uniffi-go-smoke-native-linux-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/uniffi-go/native
+      - name: Verify inputs and statically link the Go TCP fixture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "linux/$ARCH"
+          test -z "$(gofmt -l scripts/uniffi-go/smoke_test.go)"
+          python3 -B scripts/uniffi-go/check.py smoke \
+            --native "$RUNNER_TEMP/uniffi-go/native" --bindings "$RUNNER_TEMP/uniffi-go/bindings"

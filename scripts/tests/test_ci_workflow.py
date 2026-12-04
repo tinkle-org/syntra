@@ -253,11 +253,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
             "clippy", "rust", "native-macos", "native-windows", "generated-rust", "manifest-cases",
-            "package", "security", "parser-checks", "actionlint", "dependency-review",
+            "package", "security", "parser-checks", "actionlint", "dependency-review", "uniffi-go",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
+        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security", "uniffi-go"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}

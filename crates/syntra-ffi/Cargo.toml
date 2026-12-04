@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation.workspace = true
-description = "Shared-runtime native production ABI 1 with isolated test-fixture mode; no default exports; WASM unsupported."
+description = "Syntra native C ABI and opt-in UniFFI TCP bindings; no default exports; WASM unsupported."
 
 [lib]
 name = "syntra_ffi"
@@ -18,17 +18,36 @@ default = []
 # Test-only loopback ABI, NOT a production transport. Never enable in shipped
 # binaries (including via --all-features). Default builds expose no C ABI.
 test-fixture = ["dep:syntra-core", "dep:syntra-runtime", "dep:tokio"]
-# Sole production ABI: shared Host/Initiator/recovery, native-only. Mutually
+# Production C ABI: shared Host/Initiator/recovery, native-only. Mutually
 # exclusive with test-fixture (their intentionally separate C contracts differ).
 production = ["dep:syntra-core", "dep:syntra-runtime", "dep:tokio"]
-managed-media = ["production", "dep:syntra-net", "dep:zeroize"]
+managed-media = ["production", "dep:syntra-net", "syntra-net?/media", "dep:zeroize"]
+# Encrypted TCP transport bindings; may coexist with the production C ABI.
+uniffi = [
+    "dep:futures-util",
+    "dep:syntra-core",
+    "dep:syntra-net",
+    "syntra-net?/tcp",
+    "dep:syntra-runtime",
+    "dep:thiserror",
+    "dep:tokio",
+    "tokio?/io-util",
+    "tokio?/net",
+    "dep:tokio-util",
+    "dep:uniffi",
+    "dep:zeroize",
+]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+futures-util = { workspace = true, optional = true }
 syntra-core = { path = "../syntra-core", version = "1.0.0-rc.9", optional = true }
 syntra-runtime = { path = "../syntra-runtime", version = "1.0.0-rc.9", optional = true }
-syntra-net = { path = "../syntra-net", version = "1.0.0-rc.9", default-features = false, features = ["media"], optional = true }
+syntra-net = { path = "../syntra-net", version = "1.0.0-rc.9", default-features = false, optional = true }
+thiserror = { workspace = true, optional = true }
 zeroize = { version = "1", features = ["alloc"], optional = true }
 tokio = { version = "1", default-features = false, features = ["sync", "time", "rt-multi-thread", "macros"], optional = true }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"], optional = true }
+uniffi = { version = "=0.31.0", default-features = false, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # Random test-library filenames; production connection IDs come from runtime.

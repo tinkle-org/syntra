@@ -23,6 +23,9 @@ jobs:
     with:
       seconds: 60
 
+  uniffi-go:
+    uses: ./.github/workflows/uniffi-go.yml
+
   fmt:
     name: rustfmt check
     runs-on: ubuntu-24.04
@@ -456,7 +459,7 @@ jobs:
 
   required:
     name: required CI status
-    needs: [clippy, rust, native-macos, native-windows, generated-rust, manifest-cases, package, security, parser-checks, actionlint, dependency-review]
+    needs: [clippy, rust, native-macos, native-windows, generated-rust, manifest-cases, package, security, parser-checks, actionlint, dependency-review, uniffi-go]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -478,7 +481,7 @@ jobs:
                   raise SystemExit(f"required jobs did not all succeed: {bad}")
           # Native validation and evidence jobs are hard requirements: skipped is not success.
           # fmt is informational and does not gate this aggregate check.
-          for hard in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
+          for hard in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security", "uniffi-go"):
               if bad.get(hard) != "success":
                   raise SystemExit(f"hard-required job {hard} was {bad.get(hard)}")
           # Include dependency-review when it was applicable: fail required
