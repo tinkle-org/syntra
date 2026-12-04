@@ -99,6 +99,7 @@ impl MethodRule {
 }
 
 /// Return application bytes or a public RPC error.
+/// An error requires a registered, nonzero Syntra code; invalid codes fail the RPC as INTERNAL.
 #[derive(uniffi::Enum)]
 pub enum RpcReply {
     Payload { bytes: Vec<u8> },
@@ -498,7 +499,12 @@ impl Handler for Binding {
             match job.await {
                 Ok(Ok(RpcReply::Payload { bytes })) => HandlerOutcome::Payload(bytes),
                 Ok(Ok(RpcReply::Error { code, message })) => {
-                    HandlerOutcome::error(ErrorCode::from_i32_lossy(code).0, message)
+                    match ErrorCode::from_i32_lossy(code) {
+                        (ErrorCode::Unspecified, _) | (_, Some(_)) => {
+                            HandlerOutcome::error(ErrorCode::Internal, "invalid handler error code")
+                        }
+                        (code, None) => HandlerOutcome::error(code, message),
+                    }
                 }
                 _ => HandlerOutcome::error(ErrorCode::Internal, "handler failed"),
             }

@@ -19,6 +19,12 @@ UNIFFI = "0.31.0"
 GENERATOR_VERSION = f"uniffi-bindgen 0.7.1+v{UNIFFI}"
 GENERATOR_RUST = "1.100.1"
 GENERATOR_REVISION = "0b7fb4ceef12021bd7f790cc516fa9133e001813"
+# The build and smoke verifier share the same binding manifest contract.
+BINDING_METADATA = {
+    "generator_revision": GENERATOR_REVISION,
+    "generator_version": GENERATOR_VERSION,
+    "sdk_release": False,
+}
 ARCHIVE = "libsyntra_ffi.a"
 BINDING_FILES = ("syntra_ffi.go", "syntra.h")
 MANIFEST = "manifest.json"
@@ -151,8 +157,7 @@ def build(out, generator):
             if emitted != {f"syntra/{name}" for name in BINDING_FILES}:
                 raise SystemExit(f"Expected only one Go file and one header from bindgen; found {sorted(emitted)}")
             # A supplied local binary is trusted to be from the pin after the version check.
-            write_manifest(bindings, BINDING_FILES, **source, generator_revision=GENERATOR_REVISION,
-                           generator_version=GENERATOR_VERSION, sdk_release=False)
+            write_manifest(bindings, BINDING_FILES, **source, **BINDING_METADATA)
 
         if source_info() != source:
             raise SystemExit("Rust source provenance changed during the build; use a fresh output directory and retry")
@@ -164,13 +169,15 @@ def build(out, generator):
 
 
 def stage_verified(directory, dest, names, **expected):
-    """Verify provenance and hash each private copy used by cgo."""
+    """Verify typed provenance fields and hash each private copy used by cgo."""
     path = directory / MANIFEST
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise SystemExit(f"{path}: expected a JSON object")
     for key, value in expected.items():
-        if data.get(key) != value:
+        actual = data.get(key)
+        # Python considers False equal to 0 and 0.0, but JSON types must match.
+        if type(actual) is not type(value) or actual != value:
             raise SystemExit(f"{path}: {key} does not match (expected {value!r})")
     hashes = data.get("sha256")
     if not isinstance(hashes, dict) or hashes.keys() != set(names):
@@ -205,7 +212,7 @@ def smoke(native, bindings):
         package = module / "syntra"
         package.mkdir()
         stage_verified(native, package, (ARCHIVE,), **source, target=target)
-        stage_verified(bindings, package, BINDING_FILES, **source, generator_revision=GENERATOR_REVISION)
+        stage_verified(bindings, package, BINDING_FILES, **source, **BINDING_METADATA)
         shutil.copyfile(FIXTURES / "smoke_test.go", module / "smoke_test.go")
         (module / "go.mod").write_text("module example.com/syntra-uniffi-smoke\n\ngo 1.23.0\n", encoding="utf-8")
         print(f"Testing {source['source_commit']} ({source['source_state']}) on {target}", flush=True)

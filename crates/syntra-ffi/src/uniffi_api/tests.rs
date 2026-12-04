@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use syntra_core::secure_channel;
+use syntra_core::{secure_channel, ErrorCode};
 
 use super::{
     client::{connect_tcp, TcpClientConfig},
@@ -16,6 +16,7 @@ use super::{
 };
 
 const ECHO: &str = "/fixture.Transport/Echo";
+const FAIL: &str = "/fixture.Transport/Fail";
 const WITHDRAW: &str = "/fixture.Transport/Withdraw";
 const PRINCIPAL: &str = "fixture-principal";
 const LOOKUP_KEY: [u8; 32] = [7; 32];
@@ -87,6 +88,13 @@ impl HostCallbacks for Hooks {
         payload: Vec<u8>,
     ) -> Result<RpcReply, CallbackError> {
         assert_eq!(peer.principal, PRINCIPAL);
+        if method == FAIL {
+            let bytes = payload.try_into().map_err(|_| CallbackError::Failed)?;
+            return Ok(RpcReply::Error {
+                code: i32::from_be_bytes(bytes),
+                message: "fixture failure".into(),
+            });
+        }
         assert_eq!(method, ECHO);
         if let Some((started, release)) = &self.blocked_handler {
             started.send(ctx).map_err(|_| CallbackError::Failed)?;
@@ -250,6 +258,56 @@ fn dual_mode_joins_and_directs_notifications_without_falling_back() {
     returning.close().unwrap();
     boot.close().unwrap();
     host.close(2000).unwrap();
+    host.close(2000).unwrap();
+}
+
+#[test]
+fn host_callback_replies_require_a_registered_nonzero_error_code() {
+    let (key, pin) = secure_channel::generate_server_key().unwrap();
+    let (may_admit, _admitted) = mpsc::channel();
+    let mut config = host_config(key);
+    config
+        .method_rules
+        .push(rule(ChannelMode::Bootstrap, FAIL, Admission::Allow));
+    let host = listen_tcp(
+        config,
+        Box::new(Hooks {
+            may_admit,
+            blocked_lookup: None,
+            blocked_admit: None,
+            blocked_handler: None,
+        }),
+    )
+    .unwrap();
+    let client = connect_tcp(
+        client_config(&host, pin, ChannelMode::Bootstrap),
+        Cancellation::new(),
+    )
+    .unwrap();
+    let unknown = ErrorCode::Unknown;
+    for (code, expected_code, expected_message) in [
+        (unknown.as_i32(), unknown, "fixture failure"),
+        (1000, ErrorCode::Internal, "invalid handler error code"),
+        (0, ErrorCode::Internal, "invalid handler error code"),
+    ] {
+        let error = client
+            .call(
+                FAIL.into(),
+                code.to_be_bytes().to_vec(),
+                1000,
+                Cancellation::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                TransportError::RemoteRpc { code, raw_code: None, message }
+                    if *code == expected_code.as_i32() && message == expected_message
+            ),
+            "unexpected result for callback code {code}: {error:?}"
+        );
+    }
+    client.close().unwrap();
     host.close(2000).unwrap();
 }
 

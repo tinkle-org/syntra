@@ -464,9 +464,18 @@ C-only and does not include this feature.
 
 The adapter exposes a native-only encrypted TCP host and client, with no WASM
 or terminal receipt support. The host uses static RPC rules keyed by principal,
-channel mode, and method; unmatched requests are denied. Callbacks can run
-concurrently and must honor cancellation and deadlines cooperatively. They
-must not wait on blocking transport calls or leave work running after return.
+channel mode, and method; unmatched requests are denied.
+
+[Host callbacks](crates/syntra-ffi/src/uniffi_api/host.rs) can run concurrently.
+Only `lookup_key`, `admit`, and `handle` receive a `WorkContext` and must use it
+to honor cancellation and deadlines cooperatively. For Returning connections,
+`binding_active` receives only a `VerifiedChannel` and must return promptly.
+The host waits at most 100 ms for the validity check, or less if an earlier
+cutoff applies; a timeout fails the check closed without stopping a callback
+that has already started.
+
+No callback may wait on blocking transport calls or leave work running after
+it returns.
 
 The [Go smoke workflow](.github/workflows/uniffi-go.yml) generates one Go/header
 pair and tests it against separate Linux amd64 and arm64 static archives. The
@@ -484,8 +493,18 @@ python3 -B scripts/uniffi-go/check.py smoke \
   --native "$OUT/native" --bindings "$OUT/bindings"
 ```
 
-On the second architecture, omit `--generator` and use the same `bindings/`
-output. Dirty local builds are for development only; CI requires a clean Rust
+On the second architecture, check out the same Rust commit. Copy the first
+build's entire `$OUT/bindings` directory, including `manifest.json`, and set
+`BINDINGS` to the path of that copy. From the repository root, build only the
+native archive into a fresh output directory and smoke-test it with those bindings:
+
+```sh
+OUT2=$(mktemp -d /tmp/syntra-uniffi-go.XXXXXX)
+python3 -B scripts/uniffi-go/check.py build --out "$OUT2"
+python3 -B scripts/uniffi-go/check.py smoke --native "$OUT2/native" --bindings "$BINDINGS"
+```
+
+Dirty local builds are for development only; CI requires a clean Rust
 checkout. The workflow's artifacts are smoke-test inputs, not a published Go
 SDK. The raw bindings lack Go callback panic containment; the downstream Go
 release must still package and test its guarded module. This workflow does not
