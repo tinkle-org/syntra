@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-core"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.9"
 dependencies = [
  "bytes",
  "criterion",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-ffi"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.9"
 dependencies = [
  "getrandom 0.3.4",
  "syntra-core",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-integration"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.9"
 dependencies = [
  "futures-util",
  "syntra-core",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-net"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.9"
 dependencies = [
  "criterion",
  "fs2",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "syntra-runtime"
-version = "1.0.0-rc.8"
+version = "1.0.0-rc.9"
 dependencies = [
  "bytes",
  "fs2",
