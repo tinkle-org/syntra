@@ -299,8 +299,8 @@ those results dirty; do not identify them as a measurement of unmodified `HEAD`.
 
 ## Main-push CPU baseline
 
-When source or build inputs change on `main`, `benchmarks.yml` checks out the
-SHA before the push (not `HEAD^`) and the pushed SHA on one
+When source or build inputs change on `main`, Release-plz calls `benchmarks.yml`
+with the SHA before the push (not `HEAD^`) and the pushed SHA. The two revisions run on one
 `blacksmith-4vcpu-ubuntu-2404-arm` runner. Both builds use default features,
 the optimized bench profile, Rust 1.89.0 and each revision's lockfile. On the
 introducing push only, it copies the measurement harnesses into the old checkout
@@ -308,6 +308,8 @@ and measures that same revision twice to check noise on the actual runner.
 Thereafter each harness compiles against its own codec; keep the five workloads
 and timing boundaries stable across comparisons. No prior artifact is needed.
 If the push creates `main`, the job skips because there is no previous tip.
+Every release squash must pass Benchmarks before publication. A manual release
+retry compares the selected squash commit with its parent.
 An incompatible build, missing case, or unreadable comparison fails the job.
 
 The gate covers only the two request round trips and three warm records above.

@@ -3,6 +3,8 @@ name: Parser property checks
 on:
   workflow_call:
     inputs:
+      release_commit:
+        type: string
       seconds:
         description: Seconds per target (1–900)
         required: true
@@ -22,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - name: Install pinned fuzz tools
         run: |
