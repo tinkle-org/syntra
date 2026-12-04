@@ -14,7 +14,7 @@ class BenchmarkTests(unittest.TestCase):
         paths = {name: Path(tmp.name, name) for name in bench.CASES}
         for name, path in paths.items():
             path.write_bytes(name.encode())
-        return paths
+        return {name: bench.Benchmark(path.resolve(), path.parent) for name, path in paths.items()}
 
     def test_only_lower_bound_strictly_above_ten_percent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,7 +52,7 @@ class BenchmarkTests(unittest.TestCase):
         for should_fail in (False, True):
             first = {record, frame}
             if should_fail:
-                new["frame_codec"].write_bytes(b"changed")
+                new["frame_codec"].executable.write_bytes(b"changed")
             with self.subTest(changed=should_fail), patch.object(bench, "build_benches", side_effect=[old, new]), \
                     patch.object(bench, "measure", side_effect=[first, {record, frame}]) as m:
                 if should_fail:
@@ -68,7 +68,37 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Expected.*benchmark executables"):
                 bench.build_benches(Path("old"))
 
+    def test_runs_each_revision_in_its_cargo_package_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = root / "old", root / "new"
+            old_package, new_package = old / "rust/core", new / "crates/syntra-core"
+            old_bins, new_bins = self.binaries(), self.binaries()
+
+            def cargo_output(package, binaries):
+                return "\n".join(json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"kind": ["bench"], "name": name},
+                    "manifest_path": str(package / "Cargo.toml"),
+                    "executable": str(binary.executable),
+                }) for name, binary in binaries.items())
+
+            with patch.object(bench.subprocess, "check_output", side_effect=[
+                cargo_output(old_package, old_bins), cargo_output(new_package, new_bins),
+            ]), patch.object(bench.subprocess, "run") as run, patch.object(bench, "suspects", return_value=set()):
+                bench.compare(old, new, root)
+
+            self.assertEqual(
+                [(call.args[0][0], call.kwargs["cwd"]) for call in run.call_args_list],
+                [(binary.executable, package) for package, binaries in (
+                    (old_package, old_bins), (new_package, new_bins),
+                ) for binary in binaries.values()],
+            )
+
     def test_shared_output_paths_are_not_evidence_of_identical_builds(self):
-        with patch.object(bench, "build_benches", return_value=self.binaries()):
+        old = self.binaries()
+        new = {name: bench.Benchmark(binary.executable, Path("different/package"))
+               for name, binary in old.items()}
+        with patch.object(bench, "build_benches", side_effect=[old, new]):
             with self.assertRaisesRegex(ValueError, "separate Cargo target"):
                 bench.compare(Path("old"), Path("new"), Path("out"))
