@@ -184,9 +184,8 @@ cancel for PRs):
   should require CodeQL results on `main` with security severity **High or higher**.
   An uploaded scan alone does not block findings. Enable repository secret scanning
   and push protection in GitHub settings; never allowlist a whole fixture directory.
-- `Release-plz` – validated release PRs, per-package `syntra-<crate>-vX.Y.Z`
-  tags and gated Cargo publishing for eligible packages. Packages marked
-  `publish = false` are excluded. See
+- `Release-plz` – prepares release PRs and runs the post-merge checks before
+  publishing. Packages marked `publish = false` are excluded. See
   [release-plz.toml](release-plz.toml) and the workflow's credential gates.
 
 Dependabot updates `cargo` and `github-actions` weekly; update SHAs via
@@ -317,18 +316,21 @@ On pushes to `main`, Release-plz opens or updates a release PR. The same job
 then updates `fuzz/Cargo.lock` on the generated branch: the standalone parser
 workspace depends on the local core and runtime crates, but Release-plz only
 updates the root workspace lockfile. Review and run checks on the final PR head.
-With `release_always = false`, only a merged release PR is eligible. A maintainer
-must manually dispatch Release-plz on `main` with the reviewed squash SHA;
-merging does not publish. Release validation must pass before the
-release job publishes Cargo packages, creates immutable per-package tags, and
-creates matching GitHub Releases with changelog notes. `git_release_type = "auto"`
+With `release_always = false`, only a merged release PR is eligible. Require
+CI, CodeQL and Integration through the `main` branch ruleset before merging
+the release PR. On `main`, the Release-plz workflow calls CI, CodeQL,
+Integration and Benchmarks for the exact squash commit. The publish job runs
+last, only if those jobs and release validation succeed. It publishes the
+validated commit, creating immutable per-package tags and matching GitHub
+Releases with changelog notes.
+`git_release_type = "auto"`
 marks `1.0.0-rc.x` releases as prereleases. Keep GitHub Releases and crates.io
 versions aligned through this one job rather than creating a second release
 workflow.
 
 Before merging an RC release PR, check its version and changelogs, including any
 reported API breaks. Keep the `-rc.N` suffix until a stable release is intended;
-do not create tags or GitHub Releases manually. Require CI and Integration to
+do not create tags or GitHub Releases manually. Require CI, CodeQL and Integration to
 pass on the current release PR revision, not only on its base branch. Generated
 PR checks can require approval under GitHub's Actions policy. Approve the runs
 after reviewing the diff; if no runs were created with the built-in token,
@@ -365,19 +367,17 @@ put its value in a command, file, PR, or commit. See the
 [Release-plz quickstart](https://release-plz.dev/docs/github/quickstart) and
 [release command](https://release-plz.dev/docs/usage/release).
 
-After manual dispatch, monitor the Release-plz run for that merge commit and verify that
-each eligible crate version, immutable tag, and GitHub prerelease agree. For a
-transient runner, registry, or credential failure, resolve the external cause
-and rerun the failed release run after reviewing its revision. A rerun uses the
-original source and workflow; it cannot pick up a later source fix. After a
-reviewed workflow-only fix, use the Release-plz workflow's manual Run workflow
-action on `main`, with `release_commit` set to the full lowercase SHA of the
-original release-PR squash merge. The target must contain the Protobuf schema,
-Buf configuration, and local generation and evidence scripts required by the
-[release workflow](.github/workflows/release-plz.yml). This retry verifies that the commit is on
-`main` and belongs to a merged release-plz PR, reruns all validation on that exact
-commit, then publishes from the same revision with the current workflow. It
-does not prepare another release PR or bypass `release_always = false`.
+After the merge, monitor the Release-plz run for the squash commit and verify
+that each eligible crate version, immutable tag, and GitHub prerelease agree.
+If a required check fails or times out, fix the cause and rerun the failed jobs.
+A rerun uses the original source and workflow. Later pushes to `main` do not
+cancel earlier main CI runs.
+If there is no release run to rerun, or after a reviewed workflow-only fix, use
+**Actions → Release-plz → Run workflow** on `main` with `release_commit` set to
+the full lowercase SHA of the original release-PR squash. The target must contain
+the Protobuf schema, Buf configuration, and local evidence inputs required by the
+[release workflow](.github/workflows/release-plz.yml). Manual retry uses the same
+CI and validation gates and does not prepare another release PR.
 For implementation fixes, prepare a new release PR for the corrected revision,
 accounting for any package versions already published.
 After a partial publication, inspect every crate version, tag, and GitHub Release
@@ -385,4 +385,4 @@ before retrying: an already-published package can be skipped rather than having
 missing GitHub metadata repaired automatically.
 Never move existing tags or try to overwrite a published version. There is
 deliberately no workflow-wide concurrency group that could replace a queued
-manual release; only release-PR updates are serialized.
+release for another revision. Publication attempts for the same SHA are serialized.

@@ -1,7 +1,7 @@
 name: Release-plz
 
-# Pushes can prepare a release PR. A maintainer must manually dispatch
-# publication on main, selecting the exact merged release-PR squash.
+# Pushes prepare release PRs and publish release-PR squashes after CI and release
+# validation pass. Manual retries on main use the same gates and an exact SHA.
 # Per-crate tags use the default `{{ package }}-v{{ version }}` pattern, which
 # matches the required immutable `syntra-<crate>-vX.Y.Z` scheme.
 #
@@ -26,7 +26,7 @@ on:
         required: true
         type: string
 
-# Serialize PR preparation only; do not replace pending publication requests.
+# No workflow-level concurrency: unrelated pushes must not replace a queued release.
 
 permissions:
   contents: read
@@ -42,57 +42,167 @@ env:
 # separate crates.io credential, exposed only to the gated publication step.
 
 jobs:
-  validate-release:
-    name: Release validation
-    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+  release-source:
+    name: Select main revision and verify release source
+    if: github.repository == 'tinkle-org/syntra-rs' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
       release_commit: ${{ steps.select-release.outputs.release_commit }}
+      base_commit: ${{ steps.select-release.outputs.base_commit }}
+      run_benchmarks: ${{ steps.select-release.outputs.run_benchmarks }}
     steps:
-      - name: Checkout dispatch snapshot
+      - name: Checkout workflow snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Prove and select the manual release commit
+      - name: Prove release PR and exact squash commit
         id: select-release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
+          BEFORE: ${{ github.event.before }}
         run: |
           test "$GITHUB_REF" = refs/heads/main
+          case "$GITHUB_EVENT_NAME" in
+            push) RELEASE_COMMIT=$GITHUB_SHA ;;
+            workflow_dispatch) ;;
+            *) exit 1 ;;
+          esac
           [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "release_commit must be a full lowercase commit SHA" >&2; exit 1; }
           commit=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")
           test "$commit" = "$RELEASE_COMMIT"
-          # Only materialize commits already in main's history at dispatch time.
-          git merge-base --is-ancestor "$commit" "$GITHUB_SHA" || { echo "release_commit must be in the dispatch snapshot of main" >&2; exit 1; }
-          # Reject pre-rollback release PRs, including the old mixed Rust/Go tree.
-          git cat-file -e "$commit:.github/workflows/native-windows.yml"
-          git cat-file -e "$commit:crates/syntra-ffi/Cargo.toml"
-          go_tree=$(git ls-tree --name-only "$commit" -- go)
-          test -z "$go_tree"
-          if git rev-parse --verify "${commit}^2" >/dev/null 2>&1; then
-            echo "manual retries require a squash-merged release commit, not a merge commit" >&2
-            exit 1
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA" || { echo "release_commit must be in the workflow snapshot of main" >&2; exit 1; }
+          # A branch name alone does not establish release-PR provenance.
+          prs=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/commits/${commit}/pulls")
+          pr=$(jq -r --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+            [ .[][] | select(.head.ref | startswith("release-plz-")) ]
+            | if length == 0 then empty
+              elif length != 1 then error("ambiguous release PR")
+              else .[0] | select(.merged_at != null and .merge_commit_sha == $sha
+                and .user.login == "github-actions[bot]" and .base.ref == "main"
+                and .base.repo.full_name == $repo and .head.repo.full_name == $repo)
+                | .head.sha end' <<< "$prs")
+          if [[ -z "$pr" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push ]] || { echo "Commit must be the merge of a same-repository, bot-created release-plz PR on main" >&2; exit 1; }
+            echo "Not a release PR squash; nothing to publish."
+          else
+            [[ "$pr" =~ ^[0-9a-f]{40}$ ]]
+            # Reject pre-rollback releases, the old mixed Rust/Go tree, and merge commits.
+            git cat-file -e "$commit:.github/workflows/native-windows.yml"
+            git cat-file -e "$commit:crates/syntra-ffi/Cargo.toml"
+            go_tree=$(git ls-tree --name-only "$commit" -- go)
+            test -z "$go_tree"
+            git rev-parse --verify "${commit}^" >/dev/null
+            if git rev-parse --verify "${commit}^2" >/dev/null 2>&1; then
+              echo "Publication requires a squash-merged release commit, not a merge commit" >&2
+              exit 1
+            fi
+            # Release-plz can switch to the PR head if it is in the released commit's history.
+            if git cat-file -e "${pr}^{commit}" 2>/dev/null; then
+              rc=0
+              git merge-base --is-ancestor "$pr" "$commit" || rc=$?
+              [[ "$rc" == 1 ]] || { echo "PR head must not be in the release commit's ancestry" >&2; exit 1; }
+            fi
+            printf 'release_commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
           fi
-          gh api "repos/${GITHUB_REPOSITORY}/commits/${commit}/pulls" \
-            --jq 'any(.[]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == env.RELEASE_COMMIT and (.head.ref | startswith("release-plz-")))' \
-            | python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() == "true" else "commit must be the merge of a release-plz PR on main")'
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            BEFORE=$(git rev-parse --verify "${commit}^")
+          fi
+          if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            [[ -z "$pr" ]] || { echo "No benchmark baseline for release commit" >&2; exit 1; }
+            exit 0
+          fi
+          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+          printf 'base_commit=%s\n' "$BEFORE" >> "$GITHUB_OUTPUT"
+          # Benchmark every release; keep the existing input filter for ordinary pushes.
+          changes=$(git diff --name-only "$BEFORE" "$commit" -- \
+            ':(glob)crates/**/src/**/*.rs' ':(glob)crates/**/benches/**/*.rs' \
+            ':(glob)proto/**/*.proto' ':(glob)buf*.yaml' crates/syntra-core/tests/bench_allocations.rs \
+            scripts/benchmark_baseline.py ':(glob)crates/**/build.rs' Cargo.toml Cargo.lock \
+            ':(glob)crates/**/Cargo.toml' ':(glob)crates/**/Cargo.lock' \
+            .cargo/config .cargo/config.toml rust-toolchain.toml)
+          if [[ -n "$pr" || -n "$changes" ]]; then
+            echo 'run_benchmarks=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: [release-source]
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: write # Declared by CI's PR-only dependency review job.
+    with:
+      release_commit: ${{ needs.release-source.outputs.release_commit }}
+      base_commit: ${{ needs.release-source.outputs.base_commit }}
+
+  codeql:
+    needs: [release-source]
+    uses: ./.github/workflows/codeql.yml
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      release_commit: ${{ needs.release-source.outputs.release_commit }}
+
+  integration:
+    needs: [release-source]
+    uses: ./.github/workflows/integration.yml
+    with:
+      release_commit: ${{ needs.release-source.outputs.release_commit }}
+
+  benchmarks:
+    needs: [release-source]
+    if: needs.release-source.outputs.run_benchmarks == 'true'
+    uses: ./.github/workflows/benchmarks.yml
+    with:
+      commit: ${{ needs.release-source.outputs.release_commit || github.sha }}
+      base_commit: ${{ needs.release-source.outputs.base_commit }}
+
+  validate-release:
+    name: Release validation
+    needs: [release-source]
+    if: needs.release-source.outputs.release_commit != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      release_commit: ${{ steps.select-release.outputs.release_commit }}
+    steps:
+      - name: Checkout workflow snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the commit proven by the release source gate
+        id: select-release
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.release-source.outputs.release_commit }}
+        run: |
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          commit=$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")
+          test "$commit" = "$RELEASE_COMMIT"
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
           git switch --detach "${commit}^{commit}"
           test "$(git rev-parse HEAD)" = "$commit"
           printf 'release_commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
-      - name: Require Buf and local evidence inputs in the retry target
+      - name: Require Buf, local evidence, and UniFFI inputs in the release target
         run: |
           # Name the expected inputs: globbing the older checkout would miss deleted files.
           for path in proto/syntra/v1/{capabilities,envelope,errors,events,handshake,recovery_profile,rpc,session}.proto \
-                      buf.yaml buf.gen.yaml scripts/check-generated.py scripts/local_inputs.py; do
-            test -f "$path" || { echo "Release commit is ineligible for retry: missing $path" >&2; exit 1; }
+                      buf.yaml buf.gen.yaml scripts/check-generated.py scripts/local_inputs.py \
+                      crates/syntra-ffi/uniffi.toml scripts/uniffi-go/{check.py,test_check.py,smoke_test.go}; do
+            test -f "$path" || { echo "Release commit is ineligible: missing $path" >&2; exit 1; }
           done
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
@@ -155,10 +265,13 @@ jobs:
 
   release-plz-release:
     name: Release-plz release
-    needs: [validate-release]
+    needs: [release-source, ci, codeql, integration, benchmarks, validate-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: success() && needs.validate-release.outputs.release_commit != '' && needs.validate-release.outputs.release_commit == needs.release-source.outputs.release_commit
+    concurrency:
+      group: publish-${{ needs.validate-release.outputs.release_commit }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: read
@@ -167,7 +280,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "stable"
     steps:
-      - name: Checkout dispatch snapshot
+      - name: Checkout workflow snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -200,7 +313,8 @@ jobs:
     name: Release-plz PR
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.repository == 'tinkle-org/syntra-rs' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [release-source]
+    if: github.event_name == 'push' && needs.release-source.outputs.release_commit == ''
     permissions:
       contents: write
       pull-requests: write

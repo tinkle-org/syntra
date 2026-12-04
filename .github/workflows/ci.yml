@@ -2,11 +2,15 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
+    inputs:
+      release_commit:
+        type: string
+      base_commit:
+        type: string
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'latest' || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -22,9 +26,12 @@ jobs:
     uses: ./.github/workflows/parser-checks.yml
     with:
       seconds: 60
+      release_commit: ${{ inputs.release_commit }}
 
   uniffi-go:
     uses: ./.github/workflows/uniffi-go.yml
+    with:
+      release_commit: ${{ inputs.release_commit }}
 
   fmt:
     name: rustfmt check
@@ -35,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -54,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -86,6 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -194,6 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -219,6 +230,8 @@ jobs:
 
   native-windows:
     uses: ./.github/workflows/native-windows.yml
+    with:
+      release_commit: ${{ inputs.release_commit }}
 
   generated-rust:
     name: Buf generation drift and protocol contract
@@ -231,7 +244,7 @@ jobs:
       # the historical Protobuf contract rather than comparing HEAD to itself.
       BUF_BASE_SHA: >-
         ${{ github.event_name == 'push' && github.event.before == '0000000000000000000000000000000000000000'
-        && 'b99f56bf66cfc60e5c883fce5ec707e8581364a2' || github.event.pull_request.base.sha || github.event.before }}
+        && 'b99f56bf66cfc60e5c883fce5ec707e8581364a2' || inputs.base_commit || github.event.pull_request.base.sha }}
     steps:
       - name: Checkout exact schema base (also fetches a displaced push tip)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -257,6 +270,7 @@ jobs:
           buf build ".git#ref=$base" -o "$RUNNER_TEMP/buf-base.binpb"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -292,6 +306,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -328,6 +343,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -348,6 +364,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -448,6 +465,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_commit || github.sha }}
           persist-credentials: false
       - name: actionlint (pinned)
         run: |
