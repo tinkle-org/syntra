@@ -387,6 +387,12 @@ jobs:
         run: cargo deny --locked --features syntra-net/http,syntra-net/tls-rustls,syntra-net/managed,syntra-net/proxy check advisories licenses sources
       - name: Opt-in runtime file-store dependency policy
         run: cargo deny --locked --features syntra-runtime/file-store check advisories licenses sources
+      - name: Opt-in UniFFI SDK license policy
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            cargo deny --locked --exclude-dev --no-default-features \
+              --features syntra-ffi/uniffi --target "$target" check licenses
+          done
       - name: Portable WASM dependency policy
         if: ${{ !cancelled() }}
         run: cargo deny --locked --target wasm32-unknown-unknown check advisories licenses sources

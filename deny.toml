@@ -13,8 +13,8 @@ ignore = []
 
 [licenses]
 version = 2
-# Apache-2.0 Syntra crates: only permissive licenses are allowed.
-# Anything not listed (including GPL/AGPL/LGPL copyleft) fails the check.
+# Apache-2.0 Syntra crates: permissive licenses by default, with scoped exceptions below.
+# Anything not allowed for a crate (including GPL/AGPL/LGPL copyleft) fails.
 # Unlicense (public-domain dedication, OSI-approved) is allowed.
 allow = [
   "Apache-2.0",
@@ -26,6 +26,32 @@ allow = [
   "Unlicense",
 ]
 confidence-threshold = 0.8
+
+# The opt-in UniFFI SDK graph needs this exact release. Review upgrades rather
+# than admitting MPL-2.0 globally. See syntra-rs #76 and syntra-go's NOTICE.md.
+[[licenses.exceptions]]
+crate = "uniffi@=0.31.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_core@=0.31.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_macros@=0.31.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_internal_macros@=0.31.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_meta@=0.31.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "uniffi_pipeline@=0.31.0"
+allow = ["MPL-2.0"]
 
 # LLVM's bundled fuzzer is tooling in the non-publishable fuzz workspace only.
 [[licenses.exceptions]]
