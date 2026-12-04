@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.8](https://github.com/tinkle-org/syntra-rs/compare/syntra-net-v1.0.0-rc.7...syntra-net-v1.0.0-rc.8) - 2026-12-04
+
+### Added
+
+- *(go)* expand Rust-backed SDK and unify releases ([#69](https://github.com/tinkle-org/syntra-rs/pull/69))
+
+### Other
+
+- *(deps)* bump sha2 from 0.11.1 to 0.11.3 ([#71](https://github.com/tinkle-org/syntra-rs/pull/71))
+- *(syntra)* [**breaking**] restore the rc.7 Rust-only baseline ([#72](https://github.com/tinkle-org/syntra-rs/pull/72))
+
 ## [1.0.0-rc.7](https://github.com/tinkle-org/syntra-rs/compare/syntra-net-v1.0.0-rc.6...syntra-net-v1.0.0-rc.7) - 2026-11-28
 
 ### Added
