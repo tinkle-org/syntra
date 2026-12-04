@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.10](https://github.com/tinkle-org/syntra-rs/compare/syntra-ffi-v1.0.0-rc.9...syntra-ffi-v1.0.0-rc.10) - 2026-12-04
+
+### Added
+
+- *(ffi)* add opt-in UniFFI TCP bindings ([#76](https://github.com/tinkle-org/syntra-rs/pull/76))
+
 ## [1.0.0-rc.9](https://github.com/tinkle-org/syntra-rs/compare/syntra-ffi-v1.0.0-rc.8...syntra-ffi-v1.0.0-rc.9) - 2026-12-04
 
 ### Added
