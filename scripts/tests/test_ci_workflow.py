@@ -142,6 +142,20 @@ class CiWorkflowTests(unittest.TestCase):
             '${{ runner.temp }}/parser-failure/input.bin', '${{ runner.temp }}/parser-failure/replay.txt',
         ])
 
+    def test_uniffi_go_artifacts_are_reusable_only_within_the_run(self):
+        """Keep named smoke inputs available for reruns without cross-run access."""
+        jobs = yaml.load((ROOT / ".github/workflows/uniffi-go.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+        uploads = [s["with"] for s in jobs["build"]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+        downloads = [s["with"] for s in jobs["smoke"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+        names = ["uniffi-go-smoke-native-linux-${{ matrix.arch }}", "uniffi-go-smoke-bindings"]
+        self.assertCountEqual([upload["name"] for upload in uploads], names)
+        self.assertCountEqual([download["name"] for download in downloads], names)
+        for upload in uploads:
+            self.assertEqual(upload["overwrite"], "true")
+            self.assertGreaterEqual(int(upload["retention-days"]), 30)
+        for download in downloads:
+            self.assertFalse({"github-token", "repository", "run-id"} & download.keys())
+
     def test_codeql_cancels_stale_scans_without_cross_event_cancellation(self):
         codeql = yaml.load((ROOT / ".github/workflows/codeql.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(codeql["concurrency"], {
@@ -253,11 +267,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", required)
         self.assertEqual(required["needs"], [
             "clippy", "rust", "native-macos", "native-windows", "generated-rust", "manifest-cases",
-            "package", "security", "parser-checks", "actionlint", "dependency-review",
+            "package", "security", "parser-checks", "actionlint", "dependency-review", "uniffi-go",
         ])
         passing = {job: {"result": "success"} for job in required["needs"]}
         self.run_required_check(passing)
-        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security"):
+        for job in ("rust", "native-macos", "native-windows", "generated-rust", "manifest-cases", "parser-checks", "security", "uniffi-go"):
             for result in ("failure", "cancelled", "abandoned", "skipped", None):
                 with self.subTest(job=job, result=result):
                     results = {**passing, job: {"result": result}}

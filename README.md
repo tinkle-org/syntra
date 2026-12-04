@@ -66,7 +66,7 @@ a workspace run alone does not prove default feature isolation.
 | `syntra-core` | Envelope codec, validation, handshake and protocol state; integral encryption in `syntra_core::secure_channel`: `Context`, `ClientHandshake`, `respond`, `Channel`, `Secret32`, `KeyStore`; no sockets or message-runtime dependency |
 | `syntra-runtime` | Transport-independent `Initiator`/`Host`, sessions, RPC correlation, notifications, recovery drivers |
 | `syntra-net` | Native record driver, TCP/WebSocket I/O, trusted application TLS composition, optional rustls WSS, managed networking, explicit routes/proxies, candidate HTTP/HTTPS connections and enrollment reference |
-| `syntra-ffi` | Native C ABI with explicit production and test-fixture modes |
+| `syntra-ffi` | Native C ABI with explicit production and test-fixture modes; [optional UniFFI adapter](#optional-uniffi-tcp-adapter) |
 | `syntra-integration` | Unpublished fixture peer and Docker carrier integration tests |
 
 For downstream native TCP use, depend on `syntra-net` with `default-features = false`
@@ -451,7 +451,64 @@ python3 crates/syntra-ffi/tests/build_contract.py
 do not ship it or enable it through `--all-features`. The build-contract
 check needs Python 3, `nm`, a C compiler and the WASM target. It builds
 isolated artifacts, checks exports, runs C smoke tests and verifies the
-expected FFI WASM rejection for default, fixture, production, and managed-media builds.
+expected FFI WASM rejection for default, fixture, production, managed-media, and
+UniFFI builds.
+
+### Optional UniFFI TCP adapter
+
+Enable the TCP adapter with `cargo build --locked -p syntra-ffi --features uniffi`.
+It uses procedural macros with UniFFI pinned to `=0.31.0`. Default features remain empty, the
+`production` and `managed-media` C ABIs are unchanged, and `test-fixture` cannot
+be combined with `uniffi`. The released `syntra-ffi-v1.0.0-rc.9` tag remains
+C-only and does not include this feature.
+
+The adapter exposes a native-only encrypted TCP host and client, with no WASM
+or terminal receipt support. The host uses static RPC rules keyed by principal,
+channel mode, and method; unmatched requests are denied.
+
+[Host callbacks](crates/syntra-ffi/src/uniffi_api/host.rs) can run concurrently.
+Only `lookup_key`, `admit`, and `handle` receive a `WorkContext` and must use it
+to honor cancellation and deadlines cooperatively. For Returning connections,
+`binding_active` receives only a `VerifiedChannel` and must return promptly.
+The host waits at most 100 ms for the validity check, or less if an earlier
+cutoff applies; a timeout fails the check closed without stopping a callback
+that has already started.
+
+No callback may wait on blocking transport calls or leave work running after
+it returns.
+
+The [Go smoke workflow](.github/workflows/uniffi-go.yml) generates one Go/header
+pair and tests it against separate Linux amd64 and arm64 static archives. The
+build records the Rust commit, Cargo lockfile hash, target, and artifact checksums.
+CI uses the commands below on the checked-out Rust revision. A downstream Go
+release job can do the same after checking out its reviewed Rust commit, without
+copying Rust source into the Go module.
+
+```sh
+# Set TOOLS and OUT to paths outside the checkout; OUT must be new or empty.
+python3 -B scripts/uniffi-go/check.py install-generator --root "$TOOLS"
+python3 -B scripts/uniffi-go/check.py build --out "$OUT" \
+  --generator "$TOOLS/bin/uniffi-bindgen-go"
+python3 -B scripts/uniffi-go/check.py smoke \
+  --native "$OUT/native" --bindings "$OUT/bindings"
+```
+
+On the second architecture, check out the same Rust commit. Copy the first
+build's entire `$OUT/bindings` directory, including `manifest.json`, and set
+`BINDINGS` to the path of that copy. From the repository root, build only the
+native archive into a fresh output directory and smoke-test it with those bindings:
+
+```sh
+OUT2=$(mktemp -d /tmp/syntra-uniffi-go.XXXXXX)
+python3 -B scripts/uniffi-go/check.py build --out "$OUT2"
+python3 -B scripts/uniffi-go/check.py smoke --native "$OUT2/native" --bindings "$BINDINGS"
+```
+
+Dirty local builds are for development only; CI requires a clean Rust
+checkout. The workflow's artifacts are smoke-test inputs, not a published Go
+SDK. The raw bindings lack Go callback panic containment; the downstream Go
+release must still package and test its guarded module. This workflow does not
+push to another repository, publish, or qualify Chorus.
 
 ### WASM
 

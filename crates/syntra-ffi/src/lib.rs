@@ -1,6 +1,6 @@
-//! Syntra 1.0 native C ABI: shared-runtime embedding or isolated test fixture.
+//! Syntra 1.0 native bindings.
 //!
-//! Default builds export no Syntra C ABI symbols.
+//! Default builds export neither the Syntra C ABI nor UniFFI scaffolding.
 //! - `test-fixture`: blocking loopback ABI for native tests only.
 //!   `syntra_open` always creates an in-process echo/get-put fixture.
 //! - `production`: shared-runtime initiator/host and typed recovery client. The
@@ -13,6 +13,9 @@
 //!   effects and actual durable persistence.
 //! - `managed-media`: additional protected managed client owner and lane/transfer
 //!   operations (`include/syntra_managed.h`). Includes the production ABI.
+//! - `uniffi`: protected TCP client and host bindings (`syntra_ffi` metadata and
+//!   library name). May coexist with `production`, but not `test-fixture`.
+//!   Does not expose terminal receipts or recovery.
 //!
 //! All WASM targets are rejected at compile time. The production ABI is
 //! native-only; no browser ABI is defined here.
@@ -20,6 +23,7 @@
 //! Native test commands:
 //! `cargo test -p syntra-ffi --features test-fixture`.
 //! `cargo test -p syntra-ffi --features production`.
+//! `cargo test --locked -p syntra-ffi --features uniffi`.
 //! Headers: `include/syntra.h` (fixture), `include/syntra_production.h`
 //! (production). Checks:
 //! `python3 crates/syntra-ffi/tests/build_contract.py`.
@@ -46,6 +50,15 @@ compile_error!("syntra-ffi does not support WASM: native ABIs only; no browser A
 compile_error!(
     "production and test-fixture are mutually exclusive ABI modes; never ship the fixture"
 );
+
+#[cfg(all(feature = "uniffi", feature = "test-fixture"))]
+compile_error!("uniffi and test-fixture are mutually exclusive ABI modes; never ship the fixture");
+
+#[cfg(all(feature = "uniffi", not(target_family = "wasm")))]
+uniffi::setup_scaffolding!();
+
+#[cfg(all(feature = "uniffi", not(target_family = "wasm")))]
+mod uniffi_api;
 
 #[cfg(all(feature = "test-fixture", not(target_family = "wasm")))]
 mod fixture;

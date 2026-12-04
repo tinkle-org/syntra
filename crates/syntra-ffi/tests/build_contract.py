@@ -41,15 +41,22 @@ class BuildContract(unittest.TestCase):
             self.skipTest("symbol check requires Darwin or Linux nm")
         return subprocess.run(command, text=True, capture_output=True, check=True).stdout
 
+    def exported_symbols(self):
+        return {line.split()[-1].removeprefix("_")
+                for line in self.symbols().splitlines() if line.split()}
+
     def abi_symbols(self):
-        names = {line.split()[-1].removeprefix("_")
-                 for line in self.symbols().splitlines() if line.split()}
-        return {name for name in names if name.startswith("syntra_")}
+        return {name for name in self.exported_symbols() if name.startswith("syntra_")}
+
+    def uniffi_symbols(self):
+        return {name for name in self.exported_symbols()
+                if name.startswith(("uniffi_", "ffi_syntra_ffi_", "UNIFFI_META_"))}
 
     def test_default_artifact_has_no_abi(self):
         result = self.cargo("build", "--locked", "-p", "syntra-ffi", "--no-default-features")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.abi_symbols(), set())
+        self.assertEqual(self.uniffi_symbols(), set())
 
     def test_fixture_and_production_cannot_be_combined(self):
         result = self.cargo(
@@ -73,7 +80,7 @@ class BuildContract(unittest.TestCase):
 
     def test_blocking_wasm_builds_fail_with_actionable_diagnostic(self):
         for features in [[], ["--features", "test-fixture"], ["--features", "production"],
-                         ["--features", "managed-media"]]:
+                         ["--features", "managed-media"], ["--features", "uniffi"]]:
             with self.subTest(features=features):
                 result = self.cargo(
                     "build", "--locked", "-p", "syntra-ffi", "--no-default-features",
@@ -145,6 +152,7 @@ class BuildContract(unittest.TestCase):
         self.build_library("production")
         # Exact production ABI 1 allowlist: only documented syntra_* exports.
         self.assertEqual(self.abi_symbols(), self.production_exports())
+        self.assertEqual(self.uniffi_symbols(), set())
         subprocess.run([self.link_consumer("production_smoke")], check=True, timeout=30)
 
         recovery = self.cargo(
@@ -153,19 +161,50 @@ class BuildContract(unittest.TestCase):
         )
         self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
 
-    def test_managed_additive_exports_and_protected_consumer(self):
-        self.build_library("managed-media")
-        expected = {f"syntra_managed_{name}" for name in (
+    @staticmethod
+    def managed_exports():
+        return {f"syntra_managed_{name}" for name in (
             "open", "status", "call", "next_notification", "poll", "control", "shutdown",
             "shutdown_poll", "destroy", "upload", "download", "progress", "cancel",
             "open_updates", "update_status", "storage_take", "storage_complete",
         )}
-        self.assertEqual(self.abi_symbols(), self.production_exports() | expected)
+
+    def test_managed_additive_exports_and_protected_consumer(self):
+        self.build_library("managed-media")
+        self.assertEqual(self.abi_symbols(), self.production_exports() | self.managed_exports())
+        self.assertEqual(self.uniffi_symbols(), set())
         subprocess.run([self.link_consumer("production_smoke")], check=True, timeout=30)
         test = self.cargo("test", "--locked", "-p", "syntra-ffi", "--features", "managed-media",
                           "--test", "managed_host", "--", "--ignored", "--nocapture",
                           env={"SYNTRA_MANAGED_C": str(self.link_consumer("managed_smoke", "-DNDEBUG"))})
         self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
+
+    def test_uniffi_is_opt_in_and_preserves_existing_c_exports(self):
+        expected = {
+            "ffi_syntra_ffi_uniffi_contract_version",
+            "uniffi_syntra_ffi_fn_func_connect_tcp",
+            "uniffi_syntra_ffi_fn_func_listen_tcp",
+            "uniffi_syntra_ffi_fn_init_callback_vtable_hostcallbacks",
+        }
+        for features, c_exports in [
+            ("uniffi", set()),
+            ("production,uniffi", self.production_exports()),
+            ("managed-media,uniffi", self.production_exports() | self.managed_exports()),
+        ]:
+            with self.subTest(features=features):
+                self.build_library(features)
+                self.assertEqual(self.abi_symbols(), c_exports)
+                self.assertLessEqual(expected, self.uniffi_symbols())
+                if c_exports:
+                    subprocess.run([self.link_consumer("production_smoke")], check=True, timeout=30)
+
+    def test_uniffi_and_fixture_cannot_be_combined(self):
+        result = self.cargo(
+            "check", "--locked", "-p", "syntra-ffi", "--no-default-features",
+            "--features", "uniffi,test-fixture",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uniffi and test-fixture are mutually exclusive ABI modes", result.stderr)
 
     def test_explicit_native_fixture_exports_abi(self):
         result = self.cargo(
@@ -179,6 +218,7 @@ class BuildContract(unittest.TestCase):
         self.assertNotIn("syntra_recovery_", self.symbols())
         self.assertNotIn("syntra_ffi_", self.symbols())
         self.assertNotIn("syntra_v2_", self.symbols())
+        self.assertEqual(self.uniffi_symbols(), set())
         self.assertEqual(self.abi_symbols(), {
             "syntra_abi_version", "syntra_abi_compatible", "syntra_open",
             "syntra_handshake", "syntra_call", "syntra_cancel", "syntra_cancel_current",
