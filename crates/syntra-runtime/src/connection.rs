@@ -661,6 +661,15 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn writer_is_fenced(&self) -> bool {
+        self.writer_fenced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fence_writer(&self) {
+        let _enqueue = self.emissions.lock().unwrap_or_else(|e| e.into_inner());
+        self.writer_fenced.store(true, Ordering::Release);
+    }
+
     pub fn new(
         role: Role,
         writer: mpsc::Sender<Vec<u8>>,
@@ -851,7 +860,7 @@ impl Connection {
     }
 
     pub(crate) fn writer_is_fenced(&self) -> bool {
-        self.shared.writer_fenced.load(Ordering::Acquire)
+        self.shared.writer_is_fenced()
     }
 
     /// Whether a terminal reservation has stopped new ordinary outbound admission.
@@ -865,7 +874,7 @@ impl Connection {
     pub(crate) async fn fence_writer(&self) {
         // Same linearization point as send_bytes and RPC queue admission.
         let _state = self.shared.state.write().await;
-        self.shared.writer_fenced.store(true, Ordering::Release);
+        self.shared.fence_writer();
     }
 
     pub(crate) async fn ctx(&self) -> syntra_core::ValidationContext {
@@ -897,6 +906,7 @@ impl Connection {
         // Close and queue admission linearize on state. No lifecycle lock
         // is held while waiting for channel capacity.
         let _state = self.shared.state.read().await;
+        let _enqueue = self.shared.emissions.lock().unwrap();
         if self.is_closed()
             || self.writer_is_fenced()
             || self.terminal_fenced()
@@ -912,6 +922,13 @@ impl Connection {
             permit.send(std::mem::take(&mut *bytes));
         }
         Ok(())
+    }
+
+    pub(crate) fn try_send_cancel(&self, bytes: Vec<u8>) {
+        let _enqueue = self.shared.emissions.lock().unwrap();
+        if !self.is_closed() && !self.writer_is_fenced() {
+            let _ = self.shared.writer.try_send(bytes);
+        }
     }
 
     pub(crate) async fn reserve_writer(&self) -> Result<WriterPermit<'_>, SyntraError> {

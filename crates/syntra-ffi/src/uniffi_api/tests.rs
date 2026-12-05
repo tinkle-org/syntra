@@ -344,9 +344,9 @@ fn terminal_receipt_retires_only_its_peer_and_uses_durable_outcome() {
             assert_eq!(claim.operation, payload);
             assert_eq!(claim.reservation.len(), 32);
         }
-        host.close(2000).unwrap();
-        client.close().unwrap();
-        sibling.close().unwrap();
+        host.close(2000).expect("join terminal fixture host");
+        client.close().expect("join retiring client");
+        sibling.close().expect("join sibling client");
     }
 }
 

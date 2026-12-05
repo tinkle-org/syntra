@@ -2139,7 +2139,7 @@ pub(crate) async fn connect_records_zeroizing<R: RecordReader, W: RecordWriter>(
         .min(end)
         .min(elapsed_now(&clock) + runtime.handshake_timeout);
     let (conn, outbound) =
-        Initiator::try_new_with_clock(runtime, clock.clone()).map_err(|_| Error::Configuration)?;
+        Initiator::try_new_with_driver(runtime, clock.clone()).map_err(|_| Error::Configuration)?;
     let mut channel = channel;
     let mut receive = ReceiveState::default();
     // Establishment I/O stays in the caller's future. In particular, do not

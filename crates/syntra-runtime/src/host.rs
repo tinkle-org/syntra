@@ -310,32 +310,36 @@ type Admission = Result<(execution::Execution, Option<recovery::Call>), HandlerO
 pub struct DriverReceiver(DriverQueue);
 
 enum DriverQueue {
-    Raw(mpsc::Receiver<Vec<u8>>),
+    Raw(mpsc::Receiver<Vec<u8>>, Option<Arc<Shared>>),
     Host(mpsc::Receiver<ManagedOutput>, Arc<Mutex<Calls>>),
 }
 
 impl From<mpsc::Receiver<Vec<u8>>> for DriverReceiver {
     fn from(raw: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self(DriverQueue::Raw(raw))
+        Self(DriverQueue::Raw(raw, None))
     }
 }
 
 impl DriverReceiver {
+    pub(crate) fn initiator(raw: mpsc::Receiver<Vec<u8>>, shared: Arc<Shared>) -> Self {
+        Self(DriverQueue::Raw(raw, Some(shared)))
+    }
+
     pub async fn recv(&mut self) -> Option<ManagedOutput> {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => rx.recv().await.map(Into::into),
+            DriverQueue::Raw(rx, _) => rx.recv().await.map(Into::into),
             DriverQueue::Host(rx, _) => rx.recv().await,
         }
     }
     pub fn close(&mut self) {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => rx.close(),
+            DriverQueue::Raw(rx, _) => rx.close(),
             DriverQueue::Host(rx, _) => rx.close(),
         }
     }
     pub fn discard_queued(&mut self) {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => while rx.try_recv().is_ok() {},
+            DriverQueue::Raw(rx, _) => while rx.try_recv().is_ok() {},
             DriverQueue::Host(rx, _) => while rx.try_recv().is_ok() {},
         }
     }
@@ -343,14 +347,15 @@ impl DriverReceiver {
 
 impl Drop for DriverReceiver {
     fn drop(&mut self) {
-        if let DriverQueue::Host(_, calls) = &self.0 {
-            // A reserved mpsc permit can send AFTER receiver drop. Fence under
-            // the final enqueue lock before dropping/draining the receiver, so
-            // a retained Host cannot strand a charged item in a dead channel.
-            calls
+        // A reserved mpsc permit can send after receiver drop. Fence under
+        // the final enqueue lock before dropping/draining the owned queue.
+        match &self.0 {
+            DriverQueue::Raw(_, Some(shared)) => shared.fence_writer(),
+            DriverQueue::Raw(_, None) => {}
+            DriverQueue::Host(_, calls) => calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .stop_delivery("transport writer gone");
+                .stop_delivery("transport writer gone"),
         }
     }
 }
