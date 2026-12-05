@@ -15,7 +15,9 @@
 //!   operations (`include/syntra_managed.h`). Includes the production ABI.
 //! - `uniffi`: protected TCP client and host bindings (`syntra_ffi` metadata and
 //!   library name). May coexist with `production`, but not `test-fixture`.
-//!   Does not expose terminal receipts or recovery.
+//!   Terminal receipts are opt-in for configured Returning methods via
+//!   `listen_tcp_with_request_policy`; `listen_tcp` does not enable them.
+//!   The C frame-pump ABI is unchanged, and UniFFI does not expose recovery.
 //!
 //! All WASM targets are rejected at compile time. The production ABI is
 //! native-only; no browser ABI is defined here.

@@ -468,9 +468,14 @@ The adapter exposes a native-only encrypted TCP host and client. The ordinary
 unmatched requests are denied.
 
 [Host callbacks](crates/syntra-ffi/src/uniffi_api/host.rs) can run concurrently.
-Only `lookup_key`, `admit`, and `handle` receive a `WorkContext` and must use it
-to honor cancellation and deadlines cooperatively. For Returning connections,
-`binding_active` receives only a `VerifiedChannel` and must return promptly.
+`lookup_key`, `admit`, and `handle`, along with the four
+[request-policy callbacks](crates/syntra-ffi/src/uniffi_api/request_policy.rs)
+(`request_cap`, `prepare_terminal`, `observe_terminal`, and `commit_terminal`),
+receive a `WorkContext` and must use it to honor deadlines and cancellation
+cooperatively.
+
+When used for Returning connections, `binding_active` receives only a
+`VerifiedChannel`, has no `WorkContext`, and must return promptly.
 The host waits at most 100 ms for the validity check, or less if an earlier
 cutoff applies; a timeout fails the check closed without stopping a callback
 that has already started.

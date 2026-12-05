@@ -364,9 +364,12 @@ fn terminal_reply_is_suppressed_when_authority_reports_the_wrong_owner() {
         Cancellation::new(),
     )
     .unwrap();
-    assert!(client
-        .call(RETIRE.into(), b"yes".to_vec(), 1500, Cancellation::new())
-        .is_err());
+    // The host closes the socket without replying, so the in-flight call sees transport loss.
+    let result = client.call(RETIRE.into(), b"yes".to_vec(), 1500, Cancellation::new());
+    assert!(
+        matches!(result, Err(TransportError::Unavailable)),
+        "expected transport loss instead of a terminal reply, got {result:?}"
+    );
     assert_eq!(committed.lock().unwrap().len(), 1);
     assert!(client
         .call(ECHO.into(), vec![], 1000, Cancellation::new())

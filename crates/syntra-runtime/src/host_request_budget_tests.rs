@@ -25,6 +25,7 @@ struct BudgetPolicy {
     contexts: Mutex<Vec<ElapsedDeadline>>,
     effects: AtomicUsize,
     host: Mutex<Weak<Host>>,
+    selector_release: Mutex<Option<oneshot::Receiver<()>>>,
 }
 impl Handler for BudgetPolicy {
     /// Verify lock-free classification, charge selector time, and return the local cap.
@@ -41,6 +42,22 @@ impl Handler for BudgetPolicy {
         self.selections.fetch_add(1, Ordering::SeqCst);
         self.source.0.fetch_add(self.selector_ms, Ordering::SeqCst);
         self.cap
+    }
+    fn select_request_budget<'a>(
+        &'a self,
+        principal: &'a Principal,
+        method: &'a str,
+        payload: &'a [u8],
+        _: ElapsedDeadline,
+    ) -> BoxFuture<'a, Result<Option<Duration>, AuthError>> {
+        Box::pin(async move {
+            let cap = self.request_budget(principal, method, payload);
+            let release = self.selector_release.lock().unwrap().take();
+            if let Some(release) = release {
+                release.await.unwrap();
+            }
+            Ok(cap)
+        })
     }
     /// Retain the admitted deadline and charge simulated authorization time to it.
     fn authorize_with_budget(
@@ -94,6 +111,7 @@ async fn fixture(
         contexts: Mutex::new(vec![]),
         effects: AtomicUsize::new(0),
         host: Mutex::new(Weak::new()),
+        selector_release: Mutex::new(None),
     });
     let (host, mut writer) = Host::try_new_with_clock(
         ConnectionConfig {
@@ -109,6 +127,35 @@ async fn fixture(
     *policy.host.lock().unwrap() = Arc::downgrade(&host);
     activate(&host, &mut writer).await;
     (host, writer, policy)
+}
+
+/// A classifier result cannot authorize an old or replacement binding after the wait.
+#[tokio::test(start_paused = true)]
+async fn session_removed_or_replaced_during_selection_is_rejected() {
+    for replace in [false, true] {
+        let (host, mut writer, policy) = fixture(None, 0, 0).await;
+        let id = host.bound_id.lock().unwrap().clone().unwrap();
+        let (resume, release) = oneshot::channel();
+        *policy.selector_release.lock().unwrap() = Some(release);
+        let bytes = call(7);
+        let mut ingest = Box::pin(host.ingest(&bytes));
+        assert!(futures_util::poll!(&mut ingest).is_pending());
+        assert_eq!(policy.selections.load(Ordering::SeqCst), 1);
+        if replace {
+            let mut replacement = host.sessions().get(&id).unwrap();
+            replacement.principal = Principal::new("replacement");
+            host.sessions().bind(replacement);
+        } else {
+            host.sessions().unbind(&id);
+        }
+        resume.send(()).unwrap();
+        // Drive ingress and the writer together so withdrawal can drain its result.
+        let (_, outcome) = tokio::join!(ingest, result(&mut writer, 7));
+        error(outcome, ErrorCode::Unauthenticated);
+        assert!(policy.authorized.lock().unwrap().is_empty());
+        assert_eq!(policy.effects.load(Ordering::SeqCst), 0);
+        host.close().await;
+    }
 }
 
 /// No cap, long caps and unrepresentable caps never extend wire/default/deployment time.

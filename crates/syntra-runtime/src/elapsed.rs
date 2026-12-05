@@ -29,9 +29,15 @@ pub struct ElapsedDeadline {
 impl ElapsedDeadline {
     /// Bound a sub-operation on the same elapsed clock without extending this cutoff.
     pub fn limited_to(&self, maximum_wait: Duration) -> Result<Self, ElapsedFailure> {
-        let mut deadline = self.clock.deadline_after(maximum_wait)?;
-        deadline.at = deadline.at.min(self.at);
-        Ok(deadline)
+        let now = self.clock.now();
+        if !self.clock.is_continuous() {
+            return Err(ElapsedFailure::ContinuityLost);
+        }
+        let at = now
+            .checked_add(maximum_wait)
+            .unwrap_or(self.at)
+            .min(self.at);
+        Ok(self.clock.deadline_at(at))
     }
 
     pub fn check(&self) -> Result<(), ElapsedFailure> {
@@ -248,12 +254,36 @@ impl ElapsedClock {
     }
 }
 
-#[cfg(all(
-    test,
-    any(target_os = "linux", target_os = "android", target_vendor = "apple")
-))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn sub_deadline_clamps_to_parent_even_if_wait_overflows() {
+        let clock = ElapsedClock::lifecycle_driven();
+        let parent = clock.deadline_after(Duration::from_secs(2)).unwrap();
+        assert!(clock.now().checked_add(Duration::MAX).is_none());
+        assert_eq!(parent.limited_to(Duration::MAX).unwrap().at, parent.at);
+        assert_eq!(
+            parent
+                .limited_to(Duration::from_secs(1))
+                .unwrap()
+                .remaining(),
+            Ok(Duration::from_secs(1))
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            parent.limited_to(Duration::MAX).unwrap().check(),
+            Err(ElapsedFailure::Deadline)
+        );
+        clock.invalidate();
+        assert!(matches!(
+            parent.limited_to(Duration::MAX),
+            Err(ElapsedFailure::ContinuityLost)
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn native_kernel_source_is_available_and_monotonic() {
         let first = PlatformSource.elapsed().expect("native continuous clock");

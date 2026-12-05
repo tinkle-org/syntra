@@ -195,6 +195,18 @@ impl SessionManager {
         self.inner.lock().unwrap().get(connection_id).cloned()
     }
 
+    pub(crate) fn is_current(&self, session: &Session) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&session.connection_id)
+            .is_some_and(|current| {
+                current.established_at == session.established_at
+                    && current.version == session.version
+                    && current.principal == session.principal
+            })
+    }
+
     pub fn count(&self) -> usize {
         self.inner.lock().unwrap().len()
     }

@@ -798,6 +798,8 @@ impl Host {
         self.conn.subscribe_close()
     }
 
+    /// Inspect the session registry. Use [`Host::withdraw_principal`] for live
+    /// revocation ordered with admission; direct registry edits do not close the host.
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
     }
@@ -1346,6 +1348,9 @@ impl Host {
         if !self.request_admission_open(&state) {
             return;
         }
+        // The lifecycle guard fences host withdrawal; direct registry edits
+        // can still invalidate the snapshot. Never use its cap for a replacement.
+        let session = session.as_ref().filter(|s| self.sessions.is_current(s));
         // Check before policy AND after synchronous policy; even a policy that
         // exceeds its nonblocking contract cannot cause expired handler effects.
         let rejection = if self.conn.shared.clock.now() >= deadline {
@@ -1379,7 +1384,7 @@ impl Host {
                 None
             }
         } else {
-            match session.as_ref().map(|s| {
+            match session.map(|s| {
                 self.handler.authorize_with_budget(
                     &s.principal,
                     &req.method,
@@ -1410,7 +1415,7 @@ impl Host {
                 "deadline exceeded",
             ))
         } else {
-            self.admit_execution(&session.as_ref().expect("checked binding").principal, &req)
+            self.admit_execution(&session.expect("checked binding").principal, &req)
         };
         let withdraw = matches!(
             &admission,

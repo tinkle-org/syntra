@@ -325,7 +325,7 @@ establish bulk-transfer capacity.
 | Composition | Terminal receipt status |
 | --- | --- |
 | Native encrypted TCP with factory policy and context-aware handler | Supported |
-| UniFFI TCP with `listen_tcp_with_request_policy` and typed authority | Opt-in Returning path using the native coordinator |
+| UniFFI TCP with `listen_tcp_with_request_policy` and typed authority | Opt-in terminal receipts for Returning connections only, using the native coordinator. When terminal methods are configured, `observe_terminal` replaces `binding_active` and must verify binding validity for every Returning peer on the listener, including peers that only make ordinary calls. See the [UniFFI adapter](README.md#optional-uniffi-tcp-adapter). |
 | Actual Host recovery attachment on the coordinated path | Fenced/retired before transition; runtime-tested |
 | Raw/custom record or plaintext frame driver | Unsupported; refuses before terminal effects |
 | WASM or production C frame-pump ABI | Unsupported; portable compilation/ABI tests do not enable it |
