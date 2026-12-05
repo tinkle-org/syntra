@@ -132,7 +132,13 @@ async fn fixture(
 /// A classifier result cannot authorize an old or replacement binding after the wait.
 #[tokio::test(start_paused = true)]
 async fn session_removed_or_replaced_during_selection_is_rejected() {
-    for replace in [false, true] {
+    let replacements: [Option<fn(&mut Session)>; 4] = [
+        None,
+        Some(|session| session.principal = Principal::new("replacement")),
+        Some(|session| session.version += 1),
+        Some(|session| session.established_at += Duration::from_millis(1)),
+    ];
+    for replace in replacements {
         let (host, mut writer, policy) = fixture(None, 0, 0).await;
         let id = host.bound_id.lock().unwrap().clone().unwrap();
         let (resume, release) = oneshot::channel();
@@ -141,9 +147,9 @@ async fn session_removed_or_replaced_during_selection_is_rejected() {
         let mut ingest = Box::pin(host.ingest(&bytes));
         assert!(futures_util::poll!(&mut ingest).is_pending());
         assert_eq!(policy.selections.load(Ordering::SeqCst), 1);
-        if replace {
+        if let Some(replace) = replace {
             let mut replacement = host.sessions().get(&id).unwrap();
-            replacement.principal = Principal::new("replacement");
+            replace(&mut replacement);
             host.sessions().bind(replacement);
         } else {
             host.sessions().unbind(&id);
