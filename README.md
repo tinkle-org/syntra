@@ -416,7 +416,8 @@ retried or replayed.
 The typed policy replaces the ordinary connection guard; combining it with an
 independent generic guard is refused. The runtime fences ordinary traffic and
 retires actual recovery attachments before transition. Raw/custom record, WASM,
-FFI, WS/WSS, and HTTP/HTTPS paths do not support terminal effects. Existing clients
+C frame-pump, WS/WSS, and HTTP/HTTPS paths do not support terminal effects. The
+[opt-in UniFFI TCP listener](#optional-uniffi-tcp-adapter) uses the native writer. Existing clients
 using the Protobuf wire format parse the ordinary `RpcResult`, with no new
 wire message or peer option. See
 [API, support, tests, and evidence limits](TERMINAL_RECEIPT_DESIGN.md).
@@ -462,9 +463,9 @@ It uses procedural macros with UniFFI pinned to `=0.31.0`. Default features rema
 be combined with `uniffi`. The released `syntra-ffi-v1.0.0-rc.9` tag remains
 C-only and does not include this feature.
 
-The adapter exposes a native-only encrypted TCP host and client, with no WASM
-or terminal receipt support. The host uses static RPC rules keyed by principal,
-channel mode, and method; unmatched requests are denied.
+The adapter exposes a native-only encrypted TCP host and client. The ordinary
+`listen_tcp` uses static RPC rules keyed by principal, channel mode, and method;
+unmatched requests are denied.
 
 [Host callbacks](crates/syntra-ffi/src/uniffi_api/host.rs) can run concurrently.
 Only `lookup_key`, `admit`, and `handle` receive a `WorkContext` and must use it
@@ -476,6 +477,26 @@ that has already started.
 
 No callback may wait on blocking transport calls or leave work running after
 it returns.
+
+`listen_tcp_with_request_policy` adds two opt-in hooks without changing the
+existing listener or the wire format. A read-only classifier may shorten the
+deadline for a configured method. Its wait is bounded to 25 ms or the earlier
+RPC cutoff; it must not wait on network or storage. The returned cap applies
+from receipt of the complete frame, not from the callback. Failure denies the
+call rather than dispatching it under a longer deadline.
+
+For configured Returning calls, a read-only callback can request retirement
+with an expected authority revision. The native coordinator reserves the reply
+and fences the writer before calling commit. Only fresh, matching durable
+evidence can select one predeclared result. For a listener with terminal
+methods, `observe_terminal` replaces `binding_active` for **all** Returning
+peers, including before Ready and for ordinary traffic. It must enforce complete
+binding validity, expiry and revocation. Successful local writing does not prove
+peer receipt. A timeout does not prove rollback, and shutdown continues to own
+foreign work even after the transport stops waiting.
+
+This listener does not add live remote per-request authorization before dispatch.
+It does not change the C frame-pump ABI or add WASM support.
 
 The [Go smoke workflow](.github/workflows/uniffi-go.yml) generates one Go/header
 pair and tests it against separate Linux amd64 and arm64 static archives. The

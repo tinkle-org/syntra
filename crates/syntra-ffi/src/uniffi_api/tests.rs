@@ -1,5 +1,8 @@
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -9,8 +12,12 @@ use syntra_core::{secure_channel, ErrorCode};
 use super::{
     client::{connect_tcp, TcpClientConfig},
     host::{
-        listen_tcp, Admission, BoundPeer, HostCallbacks, KeyLookup, MethodRule, RpcReply, TcpHost,
-        TcpHostConfig, VerifiedChannel, WorkContext,
+        listen_tcp, listen_tcp_with_request_policy, Admission, BoundPeer, HostCallbacks, KeyLookup,
+        MethodRule, RpcReply, TcpHost, TcpHostConfig, VerifiedChannel, WorkContext,
+    },
+    request_policy::{
+        RequestPolicyCallbacks, TcpRequestPolicy, TerminalClaim, TerminalDecision,
+        TerminalEvidence, TerminalMethod,
     },
     CallbackError, Cancellation, ChannelMode, TransportError,
 };
@@ -20,6 +27,390 @@ const FAIL: &str = "/fixture.Transport/Fail";
 const WITHDRAW: &str = "/fixture.Transport/Withdraw";
 const PRINCIPAL: &str = "fixture-principal";
 const LOOKUP_KEY: [u8; 32] = [7; 32];
+const RETIRE: &str = "/fixture.Transport/Retire";
+
+#[derive(Default)]
+struct RequestHooks {
+    committed: Arc<Mutex<Vec<(u64, TerminalClaim)>>>,
+    blocked_commit: Option<CallbackGate<Arc<WorkContext>>>,
+    blocked_classifier: Option<CallbackGate<Arc<WorkContext>>>,
+    wrong_owner: bool,
+    revoked_peer: Arc<AtomicU64>,
+}
+
+impl RequestPolicyCallbacks for RequestHooks {
+    fn request_cap(
+        &self,
+        ctx: Arc<WorkContext>,
+        _: BoundPeer,
+        _: String,
+        payload: Vec<u8>,
+    ) -> Result<Option<u32>, CallbackError> {
+        if let Some((start, release)) = &self.blocked_classifier {
+            start.send(ctx).unwrap();
+            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        Ok(match payload.as_slice() {
+            b"zero" => Some(0),
+            b"short" => Some(150),
+            _ => None,
+        })
+    }
+
+    fn prepare_terminal(
+        &self,
+        _: Arc<WorkContext>,
+        _: BoundPeer,
+        method: String,
+        payload: Vec<u8>,
+    ) -> Result<TerminalDecision, CallbackError> {
+        Ok(match (method.as_str(), payload.as_slice()) {
+            (RETIRE, b"yes") | (ECHO, b"wrapped") => TerminalDecision::Retire {
+                expected_revision: 7,
+                operation: payload,
+            },
+            (RETIRE, _) => TerminalDecision::Reject,
+            _ => TerminalDecision::PassThrough,
+        })
+    }
+
+    fn observe_terminal(
+        &self,
+        _: Arc<WorkContext>,
+        channel: VerifiedChannel,
+        _: Option<TerminalClaim>,
+    ) -> Result<TerminalEvidence, CallbackError> {
+        if self.revoked_peer.load(Ordering::Acquire) == channel.peer_id {
+            return Ok(TerminalEvidence::HardDenied);
+        }
+        let committed = self.committed.lock().unwrap();
+        Ok(
+            match committed.iter().find(|(peer, _)| *peer == channel.peer_id) {
+                Some((_, stored)) => TerminalEvidence::OwnedOutcome {
+                    reservation: if self.wrong_owner {
+                        vec![0xff; 32]
+                    } else {
+                        stored.reservation.clone()
+                    },
+                    expected_revision: stored.expected_revision,
+                    revision: 8,
+                    outcome_id: if stored.operation == b"wrapped" { 2 } else { 1 },
+                },
+                None => TerminalEvidence::Active { revision: 7 },
+            },
+        )
+    }
+
+    fn commit_terminal(
+        &self,
+        ctx: Arc<WorkContext>,
+        channel: VerifiedChannel,
+        claim: TerminalClaim,
+    ) -> Result<(), CallbackError> {
+        if let Some((start, release)) = &self.blocked_commit {
+            start.send(ctx).unwrap();
+            let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        self.committed
+            .lock()
+            .unwrap()
+            .push((channel.peer_id, claim));
+        Ok(())
+    }
+}
+
+/// Enabling terminal support does not let a revoked Returning peer use ordinary methods.
+#[test]
+fn terminal_authority_fences_ordinary_traffic_on_revocation() {
+    let hooks = RequestHooks::default();
+    let revoked = hooks.revoked_peer.clone();
+    let (host, pin, admitted) = policy_host(request_policy(true), hooks, None);
+    let peer = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    let peer_id = admitted
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .peer_id;
+    let sibling = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        peer.call(ECHO.into(), b"active".to_vec(), 1000, Cancellation::new())
+            .unwrap(),
+        b"active"
+    );
+    revoked.store(peer_id, Ordering::Release);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !peer.is_closed() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        peer.is_closed(),
+        "idle authority must withdraw a revoked binding"
+    );
+    assert!(peer
+        .call(ECHO.into(), vec![], 1000, Cancellation::new())
+        .is_err());
+    assert_eq!(
+        sibling
+            .call(
+                ECHO.into(),
+                b"live sibling".to_vec(),
+                1000,
+                Cancellation::new()
+            )
+            .unwrap(),
+        b"live sibling"
+    );
+    host.close(2000).unwrap();
+    peer.close().unwrap();
+    sibling.close().unwrap();
+}
+
+fn request_policy(terminal: bool) -> TcpRequestPolicy {
+    TcpRequestPolicy {
+        budget_methods: vec![ECHO.into()],
+        terminal_methods: if terminal {
+            vec![
+                TerminalMethod {
+                    method: RETIRE.into(),
+                    payloads: vec![b"direct".to_vec()],
+                },
+                TerminalMethod {
+                    method: ECHO.into(),
+                    payloads: vec![b"unused".to_vec(), b"wrapped-reply".to_vec()],
+                },
+            ]
+        } else {
+            vec![]
+        },
+    }
+}
+
+fn policy_host(
+    policy: TcpRequestPolicy,
+    request_hooks: RequestHooks,
+    blocked_handler: Option<CallbackGate<Arc<WorkContext>>>,
+) -> (Arc<TcpHost>, [u8; 32], mpsc::Receiver<VerifiedChannel>) {
+    let (key, pin) = secure_channel::generate_server_key().unwrap();
+    let mut config = host_config(key);
+    config
+        .method_rules
+        .push(rule(ChannelMode::Returning, RETIRE, Admission::Allow));
+    let (may_admit, admitted) = mpsc::channel();
+    let host = listen_tcp_with_request_policy(
+        config,
+        Box::new(Hooks {
+            may_admit,
+            blocked_lookup: None,
+            blocked_admit: None,
+            blocked_handler,
+        }),
+        policy,
+        Box::new(request_hooks),
+    )
+    .unwrap();
+    (host, pin, admitted)
+}
+
+/// The cap reaches the original request context; late execution stays joined.
+#[test]
+fn receipt_cap_bounds_foreign_handler_without_renewing_timeout() {
+    let (started, entered) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let (host, pin, _admitted) = policy_host(
+        request_policy(false),
+        RequestHooks::default(),
+        Some((started, Mutex::new(waiting))),
+    );
+    let client = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        client.call(ECHO.into(), b"zero".to_vec(), 1500, Cancellation::new()),
+        Err(TransportError::RemoteRpc { code: 4, .. })
+    ));
+    assert!(entered.try_recv().is_err());
+    let caller = client.clone();
+    let call = thread::spawn(move || {
+        caller.call(ECHO.into(), b"short".to_vec(), 1500, Cancellation::new())
+    });
+    let ctx = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(ctx.remaining_millis() <= 150);
+    assert!(matches!(
+        call.join().unwrap(),
+        Err(TransportError::RemoteRpc { code: 4, .. })
+    ));
+    assert!(ctx.is_cancelled());
+    assert!(matches!(
+        host.close(20),
+        Err(TransportError::ShutdownIncomplete)
+    ));
+    release.send(()).unwrap();
+    host.close(2000).unwrap();
+    client.close().unwrap();
+}
+
+/// A blocked timing selector denies rather than dispatching with a larger budget.
+#[test]
+fn late_classifier_result_is_discarded_and_worker_is_joined() {
+    let (started, entered) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let (host, pin, _admitted) = policy_host(
+        request_policy(false),
+        RequestHooks {
+            blocked_classifier: Some((started, Mutex::new(waiting))),
+            ..Default::default()
+        },
+        None,
+    );
+    let client = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    let caller = client.clone();
+    let call = thread::spawn(move || {
+        caller.call(ECHO.into(), b"ignored".to_vec(), 1500, Cancellation::new())
+    });
+    let ctx = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        call.join().unwrap(),
+        Err(TransportError::RemoteRpc { code: 7, .. })
+    ));
+    assert!(ctx.is_cancelled());
+    assert!(matches!(
+        host.close(20),
+        Err(TransportError::ShutdownIncomplete)
+    ));
+    release.send(()).unwrap();
+    host.close(2000).unwrap();
+    client.close().unwrap();
+}
+
+/// Direct and multiplexed terminal requests return only predeclared, owned results.
+#[test]
+fn terminal_receipt_retires_only_its_peer_and_uses_durable_outcome() {
+    for (method, payload, reply) in [
+        (RETIRE, &b"yes"[..], &b"direct"[..]),
+        (ECHO, &b"wrapped"[..], &b"wrapped-reply"[..]),
+    ] {
+        let hooks = RequestHooks::default();
+        let committed = hooks.committed.clone();
+        let (host, pin, admitted) = policy_host(request_policy(true), hooks, None);
+        let client = connect_tcp(
+            client_config(&host, pin, ChannelMode::Returning),
+            Cancellation::new(),
+        )
+        .unwrap();
+        let origin = admitted.recv_timeout(Duration::from_secs(1)).unwrap();
+        let sibling = connect_tcp(
+            client_config(&host, pin, ChannelMode::Returning),
+            Cancellation::new(),
+        )
+        .unwrap();
+        assert!(client
+            .call(RETIRE.into(), b"bad".to_vec(), 1500, Cancellation::new())
+            .is_err());
+        assert!(committed.lock().unwrap().is_empty());
+        assert_eq!(
+            client
+                .call(method.into(), payload.to_vec(), 1500, Cancellation::new())
+                .unwrap(),
+            reply
+        );
+        assert!(client
+            .call(ECHO.into(), vec![], 1000, Cancellation::new())
+            .is_err());
+        assert_eq!(
+            sibling
+                .call(ECHO.into(), b"sibling".to_vec(), 1000, Cancellation::new())
+                .unwrap(),
+            b"sibling"
+        );
+        {
+            let committed = committed.lock().unwrap();
+            assert_eq!(committed.len(), 1);
+            let (peer, claim) = &committed[0];
+            assert_eq!(*peer, origin.peer_id);
+            assert_eq!(claim.method, method);
+            assert_eq!(claim.operation, payload);
+            assert_eq!(claim.reservation.len(), 32);
+        }
+        host.close(2000).unwrap();
+        client.close().unwrap();
+        sibling.close().unwrap();
+    }
+}
+
+/// Persisting an effect is insufficient without fresh evidence for the reservation.
+#[test]
+fn terminal_reply_is_suppressed_when_authority_reports_the_wrong_owner() {
+    let hooks = RequestHooks {
+        wrong_owner: true,
+        ..Default::default()
+    };
+    let committed = hooks.committed.clone();
+    let (host, pin, _admitted) = policy_host(request_policy(true), hooks, None);
+    let client = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    assert!(client
+        .call(RETIRE.into(), b"yes".to_vec(), 1500, Cancellation::new())
+        .is_err());
+    assert_eq!(committed.lock().unwrap().len(), 1);
+    assert!(client
+        .call(ECHO.into(), vec![], 1000, Cancellation::new())
+        .is_err());
+    host.close(2000).unwrap();
+    client.close().unwrap();
+}
+
+/// The cutoff can retire the socket without disowning an uncooperative commit.
+#[test]
+fn terminal_cutoff_stops_receipt_but_joins_the_late_commit() {
+    let (started, entered) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let hooks = RequestHooks {
+        blocked_commit: Some((started, Mutex::new(waiting))),
+        ..Default::default()
+    };
+    let committed = hooks.committed.clone();
+    let (host, pin, _admitted) = policy_host(request_policy(true), hooks, None);
+    let client = connect_tcp(
+        client_config(&host, pin, ChannelMode::Returning),
+        Cancellation::new(),
+    )
+    .unwrap();
+    let caller = client.clone();
+    let call = thread::spawn(move || {
+        caller.call(RETIRE.into(), b"yes".to_vec(), 1000, Cancellation::new())
+    });
+    let context = entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(call.join().unwrap().is_err());
+    assert!(context.is_cancelled());
+    assert!(committed.lock().unwrap().is_empty());
+    assert!(matches!(
+        host.close(20),
+        Err(TransportError::ShutdownIncomplete)
+    ));
+    release.send(()).unwrap();
+    host.close(2000).unwrap();
+    assert_eq!(committed.lock().unwrap().len(), 1);
+    assert!(client
+        .call(ECHO.into(), vec![], 1000, Cancellation::new())
+        .is_err());
+    client.close().unwrap();
+}
 
 type CallbackGate<T> = (mpsc::Sender<T>, Mutex<mpsc::Receiver<()>>);
 

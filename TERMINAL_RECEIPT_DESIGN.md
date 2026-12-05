@@ -325,9 +325,10 @@ establish bulk-transfer capacity.
 | Composition | Terminal receipt status |
 | --- | --- |
 | Native encrypted TCP with factory policy and context-aware handler | Supported |
+| UniFFI TCP with `listen_tcp_with_request_policy` and typed authority | Opt-in Returning path using the native coordinator |
 | Actual Host recovery attachment on the coordinated path | Fenced/retired before transition; runtime-tested |
 | Raw/custom record or plaintext frame driver | Unsupported; refuses before terminal effects |
-| WASM or FFI | Unsupported; portable compilation/ABI tests do not enable it |
+| WASM or production C frame-pump ABI | Unsupported; portable compilation/ABI tests do not enable it |
 | WS/WSS or HTTP/HTTPS | Unsupported; policy refused before terminal effects |
 | Terminal policy plus independent generic connection guard | Configuration refused |
 

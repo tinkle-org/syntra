@@ -94,7 +94,7 @@ async fn install_bounds_the_complete_receipt_for_every_supported_call() {
                         version,
                         c.clock.now() + Duration::from_secs(1),
                         7,
-                        Principal::new("fixture"),
+                        (Principal::new("fixture"), Arc::from([])),
                     )
                     .unwrap();
                     assert_eq!(
@@ -122,7 +122,7 @@ async fn committing() -> (Arc<Host>, Arc<Coordinator>, Arc<Evidence>, Reservatio
         1,
         c.clock.now() + Duration::from_secs(1),
         7,
-        Principal::new("fixture"),
+        (Principal::new("fixture"), Arc::from([])),
     )
     .unwrap();
     let owner = {

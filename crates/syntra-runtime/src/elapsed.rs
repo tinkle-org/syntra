@@ -27,6 +27,13 @@ pub struct ElapsedDeadline {
     at: Instant,
 }
 impl ElapsedDeadline {
+    /// Bound a sub-operation on the same elapsed clock without extending this cutoff.
+    pub fn limited_to(&self, maximum_wait: Duration) -> Result<Self, ElapsedFailure> {
+        let mut deadline = self.clock.deadline_after(maximum_wait)?;
+        deadline.at = deadline.at.min(self.at);
+        Ok(deadline)
+    }
+
     pub fn check(&self) -> Result<(), ElapsedFailure> {
         if !self.clock.is_continuous() {
             return Err(ElapsedFailure::ContinuityLost);

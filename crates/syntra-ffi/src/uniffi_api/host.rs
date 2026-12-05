@@ -13,7 +13,7 @@ use syntra_net::{
 };
 use syntra_runtime::{
     elapsed::{ElapsedClock, ElapsedDeadline},
-    host::HandlerFut,
+    host::{terminal, HandlerFut},
     AuthError, Authenticator, CancelToken, ConnectionConfig, ExecutionLease, Handler,
     HandlerOutcome, Host, Principal, RequestContext, ShutdownPhase,
 };
@@ -25,6 +25,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::request_policy::{
+    ForeignAuthority, RequestPolicy, RequestPolicyCallbacks, TcpRequestPolicy, TerminalDecision,
+    CLASSIFIER_WAIT,
+};
 use super::{
     blocking, bounded_wait, elapsed_wait, secret, CallbackError, Cancellation, ChannelMode,
     TransportError, CLOSE_GRACE,
@@ -113,6 +117,7 @@ pub struct WorkContext {
     deadline: Deadline,
     stop: CancellationToken,
     request_cancel: Option<CancelToken>,
+    commit_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 enum Deadline {
@@ -135,12 +140,13 @@ impl WorkContext {
                 .request_cancel
                 .as_ref()
                 .is_some_and(CancelToken::is_cancelled)
+            || self.commit_gate.as_ref().is_some_and(|gate| !gate())
             || self.remaining().is_none()
     }
 }
 
 impl WorkContext {
-    fn upstream(
+    pub(super) fn upstream(
         budget: ElapsedDeadline,
         stop: CancellationToken,
         request_cancel: Option<CancelToken>,
@@ -149,6 +155,21 @@ impl WorkContext {
             deadline: Deadline::Upstream(budget),
             stop,
             request_cancel,
+            commit_gate: None,
+        })
+    }
+
+    /// The coordinator can revoke commit eligibility before worker entry.
+    pub(super) fn for_commit(
+        budget: ElapsedDeadline,
+        stop: CancellationToken,
+        gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Deadline::Upstream(budget),
+            stop,
+            request_cancel: None,
+            commit_gate: Some(gate),
         })
     }
 
@@ -206,6 +227,7 @@ struct Settings {
     modes: Vec<ChannelMode>,
     callbacks: Arc<dyn HostCallbacks>,
     method_rules: Vec<MethodRule>,
+    request_policy: Option<RequestPolicy>,
     limits: tcp::Limits,
     runtime: ConnectionConfig,
 }
@@ -297,6 +319,24 @@ fn admission_executor() -> Result<&'static Runtime, AuthError> {
         .map_err(|_| AuthError::unauthenticated())
 }
 
+// Reserve global capacity before copying the full bounded RPC payload, and
+// isolate classifier saturation from the authority and handler executor.
+const MAX_CLASSIFIERS: usize = 16;
+static CLASSIFIER_SLOTS: Semaphore = Semaphore::const_new(MAX_CLASSIFIERS);
+
+fn classifier_executor() -> Result<&'static Runtime, AuthError> {
+    static EXECUTOR: OnceLock<Result<Runtime, ()>> = OnceLock::new();
+    EXECUTOR
+        .get_or_init(|| {
+            Builder::new_current_thread()
+                .max_blocking_threads(MAX_CLASSIFIERS)
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| AuthError::denied())
+}
+
 impl Authenticator for VerifiedAdmission {
     fn authenticate(&self, credential: &[u8]) -> Result<Principal, AuthError> {
         if credential.is_empty() || self.setup.is_cancelled() {
@@ -374,7 +414,7 @@ impl pump::AuthenticatorFactory for Binding {
         &self,
         identity: &channel::VerifiedIdentity,
     ) -> Result<Option<Arc<dyn pump::ConnectionAuthorization>>, AuthError> {
-        if identity.context().mode == channel::Mode::Returning {
+        if identity.context().mode == channel::Mode::Returning && self.terminal_policy().is_none() {
             return Ok(Some(Arc::new(CurrentBinding {
                 callbacks: self.settings.callbacks.clone(),
                 channel: self.verified(identity),
@@ -383,6 +423,44 @@ impl pump::AuthenticatorFactory for Binding {
             })));
         }
         Ok(None)
+    }
+
+    fn terminal_methods(
+        &self,
+        identity: &channel::VerifiedIdentity,
+    ) -> Option<terminal::MethodPolicy> {
+        let policy = self
+            .terminal_policy()
+            .filter(|_| identity.context().mode == channel::Mode::Returning)?;
+        Some(terminal::MethodPolicy {
+            methods: policy.terminal_methods.clone(),
+            authority: Arc::new(ForeignAuthority {
+                callbacks: policy.callbacks.clone(),
+                channel: self.verified(identity),
+                jobs: self.jobs.clone(),
+                stop: self.setup.stop.clone(),
+                commit_failed: Arc::default(),
+            }),
+            read_timeout: Duration::from_millis(250),
+        })
+    }
+}
+
+impl Binding {
+    fn terminal_policy(&self) -> Option<&RequestPolicy> {
+        self.settings
+            .request_policy
+            .as_ref()
+            .filter(|policy| !policy.terminal_methods.is_empty())
+    }
+
+    fn method_rule(&self, peer: &BoundPeer, method: &str) -> Option<&MethodRule> {
+        let rules = &self.settings.method_rules;
+        let key = (peer.channel.mode, peer.principal.as_str(), method);
+        rules
+            .binary_search_by(|rule| rule.key().cmp(&key))
+            .ok()
+            .and_then(|index| rules.get(index))
     }
 }
 
@@ -431,6 +509,64 @@ impl pump::ConnectionAuthorization for CurrentBinding {
 }
 
 impl Handler for Binding {
+    fn select_request_budget<'a>(
+        &'a self,
+        _: &'a Principal,
+        method: &'a str,
+        payload: &'a [u8],
+        budget: ElapsedDeadline,
+    ) -> BoxFuture<'a, Result<Option<Duration>, AuthError>> {
+        Box::pin(async move {
+            let Some(policy) = self
+                .settings
+                .request_policy
+                .as_ref()
+                .filter(|p| p.budget_methods.contains(method))
+            else {
+                return Ok(None);
+            };
+            let peer = self.peer.get().ok_or_else(AuthError::denied)?;
+            if !self
+                .method_rule(peer, method)
+                .is_some_and(|rule| matches!(rule.admission, Admission::Allow))
+            {
+                return Ok(None);
+            }
+            let stop = self.setup.stop.child_token();
+            let _cancel_wait = stop.clone().drop_guard();
+            let permit = CLASSIFIER_SLOTS
+                .try_acquire()
+                .map_err(|_| AuthError::denied())?;
+            let wait = budget
+                .limited_to(CLASSIFIER_WAIT)
+                .map_err(|_| AuthError::denied())?;
+            let context = WorkContext::upstream(wait.clone(), stop.clone(), None);
+            let callbacks = policy.callbacks.clone();
+            let (peer, method, payload) = (peer.clone(), method.to_owned(), payload.to_vec());
+            let job = {
+                let _executor = classifier_executor()?.enter();
+                self.jobs
+                    .spawn(move || {
+                        let _permit = permit;
+                        if context.is_cancelled() {
+                            return Err(CallbackError::Failed);
+                        }
+                        callbacks.request_cap(context, peer, method, payload)
+                    })
+                    .map_err(|_| AuthError::denied())?
+            };
+            tokio::select! {
+                biased;
+                _ = wait.expired() => Err(AuthError::denied()),
+                _ = stop.cancelled() => Err(AuthError::denied()),
+                value = job => {
+                    wait.check().map_err(|_| AuthError::denied())?;
+                    value.ok().and_then(Result::ok).map(|cap| cap.map(|ms| Duration::from_millis(ms.into()))).ok_or_else(AuthError::denied)
+                },
+            }
+        })
+    }
+
     fn authorize_with_budget(
         &self,
         principal: &Principal,
@@ -448,12 +584,7 @@ impl Handler for Binding {
         }
         // rc.9 calls this under its lifecycle read guard. The lookup needs no
         // FFI, extra locks, allocation or waiting.
-        let rules = &self.settings.method_rules;
-        let key = (peer.channel.mode, principal.subject.as_str(), method);
-        let decision = rules
-            .binary_search_by(|rule| rule.key().cmp(&key))
-            .ok()
-            .and_then(|index| rules.get(index));
+        let decision = self.method_rule(peer, method);
         match decision.map(|rule| &rule.admission) {
             Some(Admission::Withdraw) => Err(AuthError::unauthenticated()),
             Some(Admission::Allow) if live() => Ok(()),
@@ -479,16 +610,50 @@ impl Handler for Binding {
             });
         };
         let callbacks = self.settings.callbacks.clone();
+        let terminal = self
+            .terminal_policy()
+            .filter(|p| {
+                p.terminal_methods.contains_key(&method)
+                    && peer.channel.mode == ChannelMode::Returning
+            })
+            .map(|p| p.callbacks.clone());
         let jobs = self.jobs.clone();
         let context =
             WorkContext::upstream(request.budget(), self.setup.stop.clone(), Some(cancel));
         Box::pin(async move {
+            let effect_guard = request.clone();
             let job = jobs.spawn(move || {
                 let _lease = lease;
-                if context.is_cancelled() {
+                if context.is_cancelled() || !effect_guard.may_start_effects() {
                     return Err(CallbackError::Failed);
                 }
-                callbacks.handle(context, peer, method, payload)
+                if let Some(terminal) = terminal {
+                    match terminal.prepare_terminal(
+                        context.clone(),
+                        peer.clone(),
+                        method.clone(),
+                        payload.clone(),
+                    )? {
+                        TerminalDecision::Retire {
+                            expected_revision,
+                            operation,
+                        } => return Ok(Err((expected_revision, operation))),
+                        TerminalDecision::Reject => {
+                            return Ok(Ok(RpcReply::Error {
+                                code: ErrorCode::FailedPrecondition.as_i32(),
+                                message: "terminal request refused".into(),
+                            }))
+                        }
+                        TerminalDecision::PassThrough if context.is_cancelled() => {
+                            return Err(CallbackError::Failed)
+                        }
+                        TerminalDecision::PassThrough => {}
+                    }
+                }
+                if context.is_cancelled() || !effect_guard.may_start_effects() {
+                    return Err(CallbackError::Failed);
+                }
+                callbacks.handle(context, peer, method, payload).map(Ok)
             });
             let Ok(job) = job else {
                 return HandlerOutcome::error(
@@ -497,8 +662,17 @@ impl Handler for Binding {
                 );
             };
             match job.await {
-                Ok(Ok(RpcReply::Payload { bytes })) => HandlerOutcome::Payload(bytes),
-                Ok(Ok(RpcReply::Error { code, message })) => {
+                Ok(Ok(Err((revision, operation)))) => request
+                    .retire_with_operation(revision, operation)
+                    .await
+                    .unwrap_or_else(|_| {
+                        HandlerOutcome::error(
+                            ErrorCode::FailedPrecondition,
+                            "terminal request refused",
+                        )
+                    }),
+                Ok(Ok(Ok(RpcReply::Payload { bytes }))) => HandlerOutcome::Payload(bytes),
+                Ok(Ok(Ok(RpcReply::Error { code, message }))) => {
                     match ErrorCode::from_i32_lossy(code) {
                         (ErrorCode::Unspecified, _) | (_, Some(_)) => {
                             HandlerOutcome::error(ErrorCode::Internal, "invalid handler error code")
@@ -535,6 +709,29 @@ pub fn listen_tcp(
     config: TcpHostConfig,
     callbacks: Box<dyn HostCallbacks>,
 ) -> Result<Arc<TcpHost>, TransportError> {
+    listen_inner(config, callbacks, None)
+}
+
+/// Bind with opt-in bounded request classification and terminal ordering.
+#[uniffi::export]
+pub fn listen_tcp_with_request_policy(
+    config: TcpHostConfig,
+    callbacks: Box<dyn HostCallbacks>,
+    policy: TcpRequestPolicy,
+    policy_callbacks: Box<dyn RequestPolicyCallbacks>,
+) -> Result<Arc<TcpHost>, TransportError> {
+    listen_inner(
+        config,
+        callbacks,
+        Some(RequestPolicy::new(policy, policy_callbacks)?),
+    )
+}
+
+fn listen_inner(
+    config: TcpHostConfig,
+    callbacks: Box<dyn HostCallbacks>,
+    request_policy: Option<RequestPolicy>,
+) -> Result<Arc<TcpHost>, TransportError> {
     let key = secret(config.server_private_key)?;
     let address = config
         .address
@@ -569,6 +766,17 @@ pub fn listen_tcp(
     {
         return Err(TransportError::InvalidArgument);
     }
+    if request_policy.as_ref().is_some_and(|policy| {
+        policy.terminal_methods.keys().any(|method| {
+            !method_rules.iter().any(|rule| {
+                rule.mode == ChannelMode::Returning
+                    && rule.method == *method
+                    && matches!(rule.admission, Admission::Allow)
+            })
+        })
+    }) {
+        return Err(TransportError::InvalidArgument);
+    }
     method_rules.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
     if method_rules
         .iter()
@@ -591,6 +799,7 @@ pub fn listen_tcp(
         modes: config.modes,
         callbacks: callbacks.into(),
         method_rules,
+        request_policy,
         limits: tcp::Limits {
             attempt_timeout,
             ..limits
@@ -744,7 +953,7 @@ async fn serve(
                     Ok(jobs) => jobs,
                     Err(error) => break Err(error.into()),
                 };
-                let setup = Arc::new(WorkContext { deadline: Deadline::Establishment(clock.clone(), budget.deadline()), stop: stop.child_token(), request_cancel: None });
+                let setup = Arc::new(WorkContext { deadline: Deadline::Establishment(clock.clone(), budget.deadline()), stop: stop.child_token(), request_cancel: None, commit_gate: None });
                 let binding = Arc::new(Binding {
                     settings: settings.clone(),
                     setup,
