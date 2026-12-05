@@ -137,6 +137,17 @@ impl Initiator {
         self.conn.shared.clock.clone()
     }
 
+    /// Construct a client with a driver-owned outbound queue that fences on drop.
+    #[doc(hidden)]
+    pub fn try_new_with_driver(
+        config: ConnectionConfig,
+        clock: crate::elapsed::ElapsedClock,
+    ) -> Result<(Self, crate::host::DriverReceiver), SyntraError> {
+        let (client, writer) = Self::try_new_with_clock(config, clock)?;
+        let writer = crate::host::DriverReceiver::initiator(writer, client.conn.shared.clone());
+        Ok((client, writer))
+    }
+
     /// Raw carrier polls must check this immediately before reading/writing,
     /// including library-generated Ping/Pong/Close writes. CLOSED alone does not
     /// forbid bounded teardown output; suspend/unknown continuity always does.
@@ -1003,7 +1014,7 @@ impl Initiator {
                         body: Some(Body::Cancel(Cancel {})),
                     };
                     if let Ok(bytes) = encode_frame(&frame, ValidationContext::active(version)) {
-                        let _ = self.conn.shared.writer.try_send(bytes);
+                        self.conn.try_send_cancel(bytes);
                     }
                 }
                 true
@@ -1078,10 +1089,7 @@ impl Initiator {
         // Send best-effort; ignore transport errors for unknown ids.
         let bytes = encode_frame(&frame, ValidationContext::active(version))?;
         let _state = self.conn.shared.state.read().await;
-        if self.conn.is_closed() || self.conn.writer_is_fenced() {
-            return Ok(());
-        }
-        let _ = self.conn.shared.writer.try_send(bytes);
+        self.conn.try_send_cancel(bytes);
         Ok(())
     }
 
@@ -1239,6 +1247,44 @@ mod tests {
     use super::*;
     use syntra_core::proto::rpc_result::Outcome;
     use syntra_core::proto::{RpcError as ProtoError, RpcResult};
+
+    #[tokio::test(start_paused = true)]
+    async fn native_writer_drop_releases_a_racing_rpc_reservation() {
+        let config = ConnectionConfig::default();
+        let clock = crate::elapsed::ElapsedClock::lifecycle_driven();
+        for enqueue_first in [true, false] {
+            let (client, writer) =
+                Initiator::try_new_with_driver(config.clone(), clock.clone()).unwrap();
+            let deadline = clock.now() + Duration::from_secs(1);
+            let (_result, mut failure, guard) = client
+                .conn
+                .shared
+                .admit_rpc(
+                    1,
+                    "/example.Echo/Echo",
+                    deadline,
+                    &crate::CancelToken::new(),
+                )
+                .unwrap();
+            let permit = client.conn.reserve_writer().await.unwrap();
+            let enqueue = move || guard.enqueue(vec![1], |bytes| permit.send(bytes));
+            if enqueue_first {
+                enqueue();
+                drop(writer);
+            } else {
+                drop(writer);
+                // Writer disposal happens before the pump can publish transport loss.
+                assert_eq!(client.shutdown_report().queued_frames, 1);
+                enqueue();
+                assert!(matches!(failure.try_recv(), Ok(SyntraError::Closed(_))));
+            }
+            client.acknowledge_transport_closed();
+            client.on_transport_lost().await;
+            let report = client.shutdown(Duration::from_secs(1)).await.unwrap();
+            assert_eq!(report.queued_frames, 0, "{report:?}");
+            assert_eq!(report.phase, crate::ShutdownPhase::Complete, "{report:?}");
+        }
+    }
 
     #[tokio::test]
     async fn guarded_credential_is_bounded_before_handoff_and_arrives_intact() {

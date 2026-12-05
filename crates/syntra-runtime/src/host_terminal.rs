@@ -6,6 +6,11 @@ use std::sync::atomic::Ordering;
 
 pub(super) const MAX_RECEIPT_FRAME_BYTES: usize = 1024;
 
+/// Check a candidate success payload at the largest request ID for this version.
+pub fn receipt_payload_fits(payload: &[u8]) -> bool {
+    bounded_receipt_frame(u64::MAX, 1, payload).is_some()
+}
+
 fn bounded_receipt_frame(id: u64, version: u32, payload: &[u8]) -> Option<Frame> {
     if payload.len() > MAX_RECEIPT_FRAME_BYTES {
         return None; // Avoid copying an oversized policy entry.
@@ -45,6 +50,15 @@ pub struct Transition {
     pub principal: Principal,
     /// Host-configured operation, never supplied by request payload bytes.
     pub method: String,
+    operation: Arc<[u8]>,
+}
+
+impl Transition {
+    /// Bounded, opaque authority data produced by trusted request policy.
+    /// It is local to this reservation and is never eligible for wire output.
+    pub fn operation(&self) -> &[u8] {
+        &self.operation
+    }
 }
 
 /// Operation-aware authoritative observation. Adapters must use bounded fresh
@@ -155,6 +169,22 @@ pub trait Authority: Send + Sync {
     ) -> BoxFuture<'_, ()> {
         self.commit(transition, lease)
     }
+
+    /// Repeat the local start check at actual worker entry if commit is queued.
+    /// A denial cannot stop a commit that has already passed its start check.
+    fn commit_with_start_gate(
+        &self,
+        transition: Transition,
+        lease: ExecutionLease,
+        budget: ElapsedDeadline,
+        may_start: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if may_start() {
+                self.commit_with_budget(transition, lease, budget).await;
+            }
+        })
+    }
 }
 
 /// Fixed host policy. No default policy exists. Payload must be non-sensitive.
@@ -261,6 +291,23 @@ impl RequestContext {
     pub fn budget(&self) -> ElapsedDeadline {
         self.clock.deadline_at(self.deadline)
     }
+
+    /// Recheck before starting actual worker effects after a queue or read-only
+    /// preparation. A successful check is a start point, not future authority.
+    pub fn may_start_effects(&self) -> bool {
+        let Some(host) = self.host.upgrade() else {
+            return false;
+        };
+        let state = host.conn.shared.state.try_read();
+        let Ok(state) = state else {
+            return false;
+        };
+        host.request_admission_open(&state)
+            && !host.conn.shared.principal_withdrawn.load(Ordering::Acquire)
+            && self.budget().check().is_ok()
+            && host.carrier_authority_current()
+            && host.calls.lock().unwrap().pending.contains_key(&self.id)
+    }
     /// Keep actual application execution accounted for while the context survives.
     pub(super) fn with_lease(mut self, lease: ExecutionLease) -> Self {
         self.lease = Some(lease);
@@ -275,6 +322,20 @@ impl RequestContext {
     /// Before reservation, a valid connection can carry a normal refusal result.
     /// After reservation, failure keeps ordinary output fenced and closes instead.
     pub async fn retire(&self, expected_revision: u64) -> Result<HandlerOutcome, Refused> {
+        self.retire_with_operation(expected_revision, Vec::new())
+            .await
+    }
+
+    /// Retire with up to 4096 opaque bytes from the trusted application adapter.
+    /// Use these only to identify the durable operation to the authority.
+    pub async fn retire_with_operation(
+        &self,
+        expected_revision: u64,
+        operation: Vec<u8>,
+    ) -> Result<HandlerOutcome, Refused> {
+        if operation.len() > 4096 {
+            return Err(Refused::Unavailable);
+        }
         let host = self.host.upgrade().ok_or(Refused::Unavailable)?;
         let coordinator = host
             .terminal
@@ -321,7 +382,7 @@ impl RequestContext {
                 self.version,
                 self.deadline,
                 expected_revision,
-                session.principal,
+                (session.principal, operation.into()),
             )?;
             host.conn
                 .shared
@@ -550,7 +611,7 @@ impl Coordinator {
         version: u32,
         request_deadline: Instant,
         revision: u64,
-        principal: Principal,
+        (principal, operation): (Principal, Arc<[u8]>),
     ) -> Result<(), Refused> {
         let now = self.clock.now();
         let deadline = request_deadline.min(now + Duration::from_secs(5));
@@ -587,6 +648,7 @@ impl Coordinator {
             expected_revision: revision,
             principal,
             method: method.to_owned(),
+            operation,
         });
         s.phase = Phase::Reserved;
         s.id = id;
@@ -722,7 +784,7 @@ impl Coordinator {
 
     /// Cross the whole-frame barrier, retain commit work, and verify owned proof.
     async fn perform(
-        &self,
+        self: &Arc<Self>,
         lease: ExecutionLease,
         sender: &Connection,
     ) -> Result<HandlerOutcome, Refused> {
@@ -748,13 +810,22 @@ impl Coordinator {
                 };
                 let authority = self.policy.authority.clone();
                 let budget = self.clock.deadline_at(cutoff);
+                let owner = Arc::downgrade(self);
+                let may_start = Arc::new(move || {
+                    owner.upgrade().is_some_and(|owner| {
+                        let state = owner.state.lock().unwrap();
+                        state.phase == Phase::Committing && owner.valid(&state)
+                    })
+                });
                 let (completed, completion) = oneshot::channel();
                 // Actual authority work has its own retained task and lease. The
                 // result/close deadline may drop this waiter, never that task.
                 let task = spawn_task(async move {
                     let _lease = lease.clone();
                     if budget.check().is_ok() {
-                        authority.commit_with_budget(claim, lease, budget).await;
+                        authority
+                            .commit_with_start_gate(claim, lease, budget, may_start)
+                            .await;
                     }
                     let _ = completed.send(());
                 });
@@ -1054,7 +1125,7 @@ mod tests {
             1,
             c.clock.now() + Duration::from_secs(seconds),
             7,
-            Principal::new("fixture"),
+            (Principal::new("fixture"), Arc::from([])),
         )
     }
     /// Model the authority callback returning before the required final read.
@@ -1088,7 +1159,7 @@ mod tests {
                 1,
                 start + Duration::from_millis(200),
                 7,
-                Principal::new("fixture")
+                (Principal::new("fixture"), Arc::from([]))
             ),
             Err(Refused::Unavailable)
         );

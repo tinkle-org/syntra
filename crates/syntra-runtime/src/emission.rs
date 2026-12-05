@@ -60,6 +60,17 @@ impl PendingGuard<'_> {
         let mut entries = self.shared.emissions.lock().unwrap();
         if let Some(entry) = entries.get_mut(&self.id) {
             if Arc::ptr_eq(&entry.state, &self.state) {
+                if self.shared.writer_is_fenced() {
+                    // Release the reserved slot without publishing into a dead queue.
+                    drop(send);
+                    let entry = entries.remove(&self.id).unwrap();
+                    self.shared.fail_entry(
+                        self.id,
+                        entry,
+                        SyntraError::Closed("connection closed".into()),
+                    );
+                    return;
+                }
                 entry.phase = EmissionPhase::Queued(bytes.as_ptr() as usize);
                 send(bytes);
             }

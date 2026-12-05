@@ -37,10 +37,10 @@
 //!   sent.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use web_time::{Duration, Instant};
 
-use futures_util::FutureExt;
+use futures_util::{future::BoxFuture, FutureExt};
 #[cfg(test)]
 use prost::Message;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -54,6 +54,7 @@ use syntra_core::{
 use crate::connection::{
     fill_random, spawn_task, Connection, ConnectionConfig, Role, Shared, TaskHandle, SHUTDOWN_GRACE,
 };
+use crate::elapsed::ElapsedDeadline;
 use crate::emission::{now, sleep_until};
 use crate::session::{AuthError, Authenticator, Principal, Session, SessionManager};
 
@@ -115,6 +116,19 @@ pub trait Handler: Send + Sync {
         _payload: &[u8],
     ) -> Option<Duration> {
         None
+    }
+
+    /// Fallible classifier for adapters that must wait on a bounded worker.
+    /// The host drops the wait at the original deadline; started external work
+    /// must remain owned by the adapter. Do not reenter ingress from the worker.
+    fn select_request_budget<'a>(
+        &'a self,
+        principal: &'a Principal,
+        method: &'a str,
+        payload: &'a [u8],
+        _budget: ElapsedDeadline,
+    ) -> BoxFuture<'a, Result<Option<Duration>, AuthError>> {
+        Box::pin(async move { Ok(self.request_budget(principal, method, payload)) })
     }
 
     /// Host-owned per-method policy, evaluated for every RPC using the
@@ -208,6 +222,17 @@ where
         self.0.request_budget(principal, method, payload)
     }
 
+    fn select_request_budget<'a>(
+        &'a self,
+        principal: &'a Principal,
+        method: &'a str,
+        payload: &'a [u8],
+        budget: ElapsedDeadline,
+    ) -> BoxFuture<'a, Result<Option<Duration>, AuthError>> {
+        self.0
+            .select_request_budget(principal, method, payload, budget)
+    }
+
     fn authorize(&self, _principal: &Principal, _method: &str) -> Result<(), AuthError> {
         Ok(())
     }
@@ -285,32 +310,36 @@ type Admission = Result<(execution::Execution, Option<recovery::Call>), HandlerO
 pub struct DriverReceiver(DriverQueue);
 
 enum DriverQueue {
-    Raw(mpsc::Receiver<Vec<u8>>),
+    Raw(mpsc::Receiver<Vec<u8>>, Option<Arc<Shared>>),
     Host(mpsc::Receiver<ManagedOutput>, Arc<Mutex<Calls>>),
 }
 
 impl From<mpsc::Receiver<Vec<u8>>> for DriverReceiver {
     fn from(raw: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self(DriverQueue::Raw(raw))
+        Self(DriverQueue::Raw(raw, None))
     }
 }
 
 impl DriverReceiver {
+    pub(crate) fn initiator(raw: mpsc::Receiver<Vec<u8>>, shared: Arc<Shared>) -> Self {
+        Self(DriverQueue::Raw(raw, Some(shared)))
+    }
+
     pub async fn recv(&mut self) -> Option<ManagedOutput> {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => rx.recv().await.map(Into::into),
+            DriverQueue::Raw(rx, _) => rx.recv().await.map(Into::into),
             DriverQueue::Host(rx, _) => rx.recv().await,
         }
     }
     pub fn close(&mut self) {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => rx.close(),
+            DriverQueue::Raw(rx, _) => rx.close(),
             DriverQueue::Host(rx, _) => rx.close(),
         }
     }
     pub fn discard_queued(&mut self) {
         match &mut self.0 {
-            DriverQueue::Raw(rx) => while rx.try_recv().is_ok() {},
+            DriverQueue::Raw(rx, _) => while rx.try_recv().is_ok() {},
             DriverQueue::Host(rx, _) => while rx.try_recv().is_ok() {},
         }
     }
@@ -318,14 +347,15 @@ impl DriverReceiver {
 
 impl Drop for DriverReceiver {
     fn drop(&mut self) {
-        if let DriverQueue::Host(_, calls) = &self.0 {
-            // A reserved mpsc permit can send AFTER receiver drop. Fence under
-            // the final enqueue lock before dropping/draining the receiver, so
-            // a retained Host cannot strand a charged item in a dead channel.
-            calls
+        // A reserved mpsc permit can send after receiver drop. Fence under
+        // the final enqueue lock before dropping/draining the owned queue.
+        match &self.0 {
+            DriverQueue::Raw(_, Some(shared)) => shared.fence_writer(),
+            DriverQueue::Raw(_, None) => {}
+            DriverQueue::Host(_, calls) => calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .stop_delivery("transport writer gone");
+                .stop_delivery("transport writer gone"),
         }
     }
 }
@@ -434,6 +464,7 @@ pub struct Host {
     recovery: Mutex<Option<recovery::Attachment>>,
     weak_self: Weak<Host>,
     terminal: Mutex<Option<Arc<terminal::Coordinator>>>,
+    carrier_authority: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     terminal_commands: Mutex<Option<mpsc::Receiver<terminal::DriverCommand>>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     dispatch_pause: Mutex<Option<Arc<DispatchPause>>>,
@@ -726,6 +757,7 @@ impl Host {
             recovery: Mutex::new(None),
             weak_self: weak_self.clone(),
             terminal: Mutex::new(None),
+            carrier_authority: OnceLock::new(),
             terminal_commands: Mutex::new(None),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             dispatch_pause: Mutex::new(None),
@@ -771,6 +803,8 @@ impl Host {
         self.conn.subscribe_close()
     }
 
+    /// Inspect the session registry. Use [`Host::withdraw_principal`] for live
+    /// revocation ordered with admission; direct registry edits do not close the host.
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
     }
@@ -798,6 +832,17 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .workers
             .len()
+    }
+
+    /// Install the carrier's local freshness gate before serving. It must be
+    /// prompt, must not run application code, and must never refresh authority.
+    #[doc(hidden)]
+    pub fn install_carrier_authority(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) -> bool {
+        self.carrier_authority.set(gate).is_ok()
+    }
+
+    fn carrier_authority_current(&self) -> bool {
+        self.carrier_authority.get().is_none_or(|check| check())
     }
 
     /// Ingest one transport unit (exactly one serialized `Frame`).
@@ -1267,6 +1312,7 @@ impl Host {
     ) {
         let timeout = self.request_timeout(&req);
         let mut deadline = received_at + timeout;
+        let mut cap_failed = false;
         let state = self.conn.shared.state.read().await;
         if !self.request_admission_open(&state) {
             return;
@@ -1283,13 +1329,23 @@ impl Host {
             && self.conn.shared.clock.now() < deadline
         {
             if let Some(session) = &session {
-                if let Some(cap) =
-                    self.handler
-                        .request_budget(&session.principal, &req.method, &req.payload)
-                {
-                    // Compare durations BEFORE addition: even Duration::MAX can
-                    // neither overflow nor extend an already bounded deadline.
-                    deadline = received_at + timeout.min(cap);
+                let budget = self.conn.shared.clock.deadline_at(deadline);
+                let select = self.handler.select_request_budget(
+                    &session.principal,
+                    &req.method,
+                    &req.payload,
+                    budget.clone(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = budget.expired() => cap_failed = true,
+                    result = select => match result {
+                        // Compare durations before adding; an oversized cap
+                        // cannot overflow or extend a bounded deadline.
+                        Ok(Some(cap)) => deadline = received_at + timeout.min(cap),
+                        Ok(None) => {},
+                        Err(_) => cap_failed = true,
+                    }
                 }
             }
         }
@@ -1297,12 +1353,25 @@ impl Host {
         if !self.request_admission_open(&state) {
             return;
         }
+        // The lifecycle guard fences host withdrawal; direct registry edits
+        // can still invalidate the snapshot. Never use its cap for a replacement.
+        let session = session.as_ref().filter(|s| self.sessions.is_current(s));
         // Check before policy AND after synchronous policy; even a policy that
         // exceeds its nonblocking contract cannot cause expired handler effects.
         let rejection = if self.conn.shared.clock.now() >= deadline {
             Some(HandlerOutcome::error(
                 ErrorCode::DeadlineExceeded,
                 "deadline exceeded",
+            ))
+        } else if !self.carrier_authority_current() {
+            Some(HandlerOutcome::error(
+                ErrorCode::Unauthenticated,
+                "credential not accepted",
+            ))
+        } else if cap_failed {
+            Some(HandlerOutcome::error(
+                ErrorCode::PermissionDenied,
+                "request policy unavailable",
             ))
         } else if syntra_core::validate_method(&req.method).is_err() {
             Some(HandlerOutcome::error(
@@ -1320,7 +1389,7 @@ impl Host {
                 None
             }
         } else {
-            match session.as_ref().map(|s| {
+            match session.map(|s| {
                 self.handler.authorize_with_budget(
                     &s.principal,
                     &req.method,
@@ -1351,7 +1420,7 @@ impl Host {
                 "deadline exceeded",
             ))
         } else {
-            self.admit_execution(&session.as_ref().expect("checked binding").principal, &req)
+            self.admit_execution(&session.expect("checked binding").principal, &req)
         };
         let withdraw = matches!(
             &admission,

@@ -2,6 +2,7 @@
 
 mod client;
 mod host;
+mod request_policy;
 #[cfg(test)]
 mod tests;
 

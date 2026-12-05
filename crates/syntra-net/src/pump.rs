@@ -630,6 +630,26 @@ impl ConnectionAuthorization for TerminalAuthorization {
 }
 
 impl FreshAuthorization {
+    /// Strict non-renewing gate after an authority cache has been initialized.
+    fn allows_dispatch(&self) -> bool {
+        if let Some(terminal) = &self.terminal {
+            return terminal.raw_allowed() && terminal.ordinary_allowed();
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.1
+            || !self.clock.is_continuous()
+            || state
+                .0
+                .is_none_or(|until| elapsed_now(&self.clock) >= until)
+        {
+            state.1 = true;
+            return false;
+        }
+        true
+    }
+
     fn new(base: Arc<dyn ConnectionAuthorization>, clock: ElapsedClock) -> Result<Self, Error> {
         let (interval, read, close) = (base.interval(), base.read_timeout(), base.close_timeout());
         let total = interval
@@ -2119,7 +2139,7 @@ pub(crate) async fn connect_records_zeroizing<R: RecordReader, W: RecordWriter>(
         .min(end)
         .min(elapsed_now(&clock) + runtime.handshake_timeout);
     let (conn, outbound) =
-        Initiator::try_new_with_clock(runtime, clock.clone()).map_err(|_| Error::Configuration)?;
+        Initiator::try_new_with_driver(runtime, clock.clone()).map_err(|_| Error::Configuration)?;
     let mut channel = channel;
     let mut receive = ReceiveState::default();
     // Establishment I/O stays in the caller's future. In particular, do not
@@ -2555,6 +2575,12 @@ async fn accept_records_impl<R: RecordReader, W: RecordWriter>(
     }
     if let Some(owner) = &owner {
         *owner.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host.clone());
+    }
+    if let Some(guard) = &authorization {
+        let guard = guard.clone();
+        if !host.install_carrier_authority(Arc::new(move || guard.allows_dispatch())) {
+            return Err(Error::Configuration);
+        }
     }
     if let Some(service) = factory.recovery_service() {
         elapsed_timeout(&clock, core_deadline, host.configure_recovery(service))
