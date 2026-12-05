@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc.11](https://github.com/tinkle-org/syntra-rs/compare/syntra-ffi-v1.0.0-rc.10...syntra-ffi-v1.0.0-rc.11) - 2026-12-05
+
+### Added
+
+- *(ffi)* [**breaking**] add UniFFI request timing and terminal receipts ([#79](https://github.com/tinkle-org/syntra-rs/pull/79))
+
 ## [1.0.0-rc.10](https://github.com/tinkle-org/syntra-rs/compare/syntra-ffi-v1.0.0-rc.9...syntra-ffi-v1.0.0-rc.10) - 2026-12-04
 
 ### Added
